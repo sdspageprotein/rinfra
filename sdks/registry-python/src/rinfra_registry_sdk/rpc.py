@@ -64,11 +64,31 @@ class CallOptions:
     metadata: Dict[str, str] = field(default_factory=dict)
 
 
+#: The only node status considered healthy for discovery.
+NODE_STATUS_ONLINE = "Online"
+
+
 @dataclass(frozen=True)
 class NodeInfo:
     id: str
     endpoints: List[Endpoint]
     metadata: Dict[str, str]
+    #: Node lifecycle status reported by the main node. Missing or empty values
+    #: are treated as Online so older main nodes stay compatible.
+    status: str = NODE_STATUS_ONLINE
+
+
+def is_node_healthy(status: str) -> bool:
+    """Return True when the node status makes the node eligible for discovery.
+
+    Only ``Online`` is healthy. Comparison is case-insensitive, and an empty
+    status is treated as ``Online`` for backward compatibility with main nodes
+    that do not report the field yet.
+    """
+    normalized = (status or "").strip()
+    if not normalized:
+        return True
+    return normalized.casefold() == NODE_STATUS_ONLINE.casefold()
 
 
 class NodeProvider(Protocol):
@@ -96,6 +116,7 @@ class RegistryNodeProvider:
                     id=str(raw.get("id", "")),
                     endpoints=endpoints,
                     metadata={str(k): str(v) for k, v in metadata.items()},
+                    status=str(raw.get("status") or NODE_STATUS_ONLINE),
                 )
             )
         return result
@@ -109,6 +130,8 @@ class Resolver:
         nodes = await self._provider.list_nodes()
         candidates: List[Endpoint] = []
         for node in nodes:
+            if not is_node_healthy(node.status):
+                continue
             if options.service and node.metadata.get("service.name") != options.service:
                 continue
             if options.service_version and node.metadata.get("service.version") != options.service_version:

@@ -23,10 +23,16 @@ type Endpoint struct {
 	Address  string `json:"address"`
 }
 
+// NodeStatusOnline is the only node status considered healthy for discovery.
+const NodeStatusOnline = "Online"
+
 type NodeInfo struct {
 	ID        string            `json:"id"`
 	Endpoints []Endpoint        `json:"endpoints"`
 	Metadata  map[string]string `json:"metadata"`
+	// Status is the node lifecycle status reported by Main. An empty value is
+	// treated as Online so that older Main versions stay compatible.
+	Status string `json:"status"`
 }
 
 type Registration struct {

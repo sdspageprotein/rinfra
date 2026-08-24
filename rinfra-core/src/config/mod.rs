@@ -1,7 +1,9 @@
 mod model;
+pub mod validate;
 pub mod watch;
 
 pub use model::*;
+pub use validate::validate;
 
 use crate::error::{AppError, ErrorCode};
 

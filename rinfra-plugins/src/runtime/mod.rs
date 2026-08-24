@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use axum::Router;
 use rinfra_core::appstate::AppState;
-use rinfra_core::cluster::NodeRegistry;
+use rinfra_core::cluster::{
+    ClusterBackend, ClusterBackendReporter, NodeRegistry, NodeStatusWriter,
+};
 use rinfra_core::config::{
     ClusterPluginConfigs, ListenerConfig, ListenerProtocol, RinfraConfig,
 };
@@ -19,7 +21,9 @@ use tokio_util::sync::CancellationToken;
 use tonic::transport::server::Router as TonicRouter;
 use tracing::{error, info, warn};
 
-use crate::cluster::{ClusterConnection, ClusterServer, ConnectedRegistry};
+use crate::cluster::{CachedNodeList, ClusterConnection, ClusterServer, ConnectedRegistry};
+#[cfg(feature = "cluster-etcd")]
+use crate::cluster::EtcdRegistry;
 use crate::config as config_loader;
 use crate::log::init_observability;
 use crate::net::middleware::builtin_http_middlewares;
@@ -32,8 +36,86 @@ use crate::telemetry::{self, OtelGuard};
 
 /// Shared cluster node list, periodically synced from the main node.
 /// Available in `AppState` on worker nodes via `state.get::<ClusterNodeList>()`.
+///
+/// Kept only for source compatibility: it exposes the raw list, so every caller
+/// has to re-implement status filtering and risks routing traffic to `Offline`
+/// or `Draining` nodes. `state.node_registry()` is now populated on worker nodes
+/// too and its `discover()` applies that filtering once, centrally.
+#[deprecated(note = "use state.node_registry() instead")]
 #[derive(Clone)]
 pub struct ClusterNodeList(pub Arc<tokio::sync::RwLock<Vec<rinfra_core::cluster::NodeInfo>>>);
+
+/// Cluster handles produced during setup, published into `AppState` in one place.
+///
+/// Trait objects rather than concrete registries, because which type fills each
+/// slot depends on the backend: the embedded main node contributes
+/// [`ConnectedRegistry`], an etcd node contributes `EtcdRegistry`, and an
+/// embedded worker contributes only a read-only cache.
+#[derive(Default)]
+struct ClusterHandles {
+    /// Read side. Present on every cluster-mode node.
+    registry: Option<Arc<dyn NodeRegistry>>,
+    /// Write side for operator-driven status changes. Absent on embedded
+    /// workers, which have no authority over the registry; the admin API reads
+    /// that absence as "this process cannot service a status change".
+    status_writer: Option<Arc<dyn NodeStatusWriter>>,
+    /// Raw list behind the deprecated [`ClusterNodeList`], embedded worker only.
+    legacy_cached: Option<CachedNodeList>,
+    /// Backend health source. Absent for the embedded backend, which has nothing
+    /// to report beyond a static "healthy".
+    backend: Option<Arc<dyn ClusterBackendReporter>>,
+}
+
+/// Publishes the cluster handles into `AppState`.
+///
+/// Split out of `run()` so the wiring itself is unit testable: worker nodes used
+/// to leave `state.node_registry()` empty, which forced callers to special-case
+/// the worker role.
+fn install_cluster_state(state: &mut AppState, handles: ClusterHandles) {
+    if let Some(writer) = handles.status_writer {
+        state.set::<Arc<dyn NodeStatusWriter>>(writer);
+    }
+
+    if let Some(registry) = handles.registry {
+        state.set::<Arc<dyn NodeRegistry>>(registry);
+    }
+
+    if let Some(backend) = handles.backend {
+        state.set::<Arc<dyn ClusterBackendReporter>>(backend);
+    }
+
+    if let Some(cached) = handles.legacy_cached {
+        #[allow(deprecated)]
+        state.set(ClusterNodeList(cached.shared()));
+    }
+}
+
+/// Resolves `plugins.cluster.backend` into a [`ClusterBackend`], failing on an
+/// unknown value or one whose feature is missing from this build.
+///
+/// Both cases are startup failures rather than a fallback to `embedded`: a node
+/// that silently fell back would register where nobody looks while reporting
+/// itself healthy.
+fn resolve_backend(config: &ClusterPluginConfigs) -> Result<ClusterBackend, AppError> {
+    let backend = ClusterBackend::parse(&config.backend)?;
+
+    #[cfg(not(feature = "cluster-etcd"))]
+    if backend == ClusterBackend::Etcd {
+        return Err(etcd_feature_missing());
+    }
+
+    Ok(backend)
+}
+
+/// The `etcd`-without-feature error, carrying the command that fixes it.
+#[cfg(not(feature = "cluster-etcd"))]
+fn etcd_feature_missing() -> AppError {
+    AppError::new(
+        rinfra_core::error::ErrorCode::ClusterBackendUnsupported,
+        "cluster backend \"etcd\" requires the 'cluster-etcd' feature; \
+         rebuild with --features cluster-etcd",
+    )
+}
 
 type HttpRouterFn = Box<dyn FnOnce(Arc<AppState>) -> Router + Send>;
 #[cfg(feature = "grpc")]
@@ -60,8 +142,12 @@ pub struct Application {
     grpc_services: HashMap<String, Vec<GrpcServiceFn>>,
     trpc_services: HashMap<String, Vec<TrpcServiceEntry>>,
     node_metadata: HashMap<String, String>,
-    cluster_registry: Option<Arc<ConnectedRegistry>>,
-    cluster_node_list: Option<Arc<tokio::sync::RwLock<Vec<rinfra_core::cluster::NodeInfo>>>>,
+    cluster_handles: ClusterHandles,
+    /// Kept beyond `AppState` registration because shutdown needs the concrete
+    /// type: announcing `Draining` and revoking leases are not part of any
+    /// backend-agnostic trait.
+    #[cfg(feature = "cluster-etcd")]
+    cluster_etcd: Option<Arc<EtcdRegistry>>,
     transform_registry: TransformRegistry,
     extra_http_middlewares: Vec<Arc<dyn rinfra_core::net::middleware::HttpMiddleware>>,
     extra_tcp_middlewares: Vec<Arc<dyn rinfra_core::net::tcp::TcpMiddleware>>,
@@ -116,6 +202,18 @@ impl Application {
     async fn build_with_plugins(&mut self) -> Result<AppState, AppError> {
         let mut ctx = PluginContext::new(self.config.clone());
         self.registry.build_all(&self.plugins, &mut ctx).await?;
+
+        // Registered here rather than by a plugin because the cluster backend is
+        // assembled by the runtime. Present only under the etcd backend: the
+        // embedded backend has no external dependency that could be unreachable,
+        // and a permanently-healthy check item would be noise.
+        #[cfg(feature = "cluster-etcd")]
+        if let Some(etcd) = &self.cluster_etcd {
+            ctx.add_health_checker(Arc::new(crate::health::EtcdHealthChecker::new(
+                etcd.clone() as Arc<dyn ClusterBackendReporter>,
+            )));
+        }
+
         let (state, routers) = ctx.into_app_parts();
 
         for router_any in routers {
@@ -133,11 +231,13 @@ impl Application {
 
     pub async fn run(mut self) -> Result<(), AppError> {
         let cluster_config = self.config.plugins.cluster.clone();
+        let backend = resolve_backend(&cluster_config)?;
 
         info!(
             app = %self.config.app.name,
             version = %self.config.app.version,
             cluster_mode = %cluster_config.mode,
+            cluster_backend = backend.as_str(),
             listeners = self.config.plugins.net.listeners.len(),
             "application starting"
         );
@@ -147,22 +247,33 @@ impl Application {
 
         // Cluster setup
         if cluster_config.is_cluster() {
-            if cluster_config.is_main() {
-                self.setup_main_cluster(&cluster_config, &token).await?;
-            } else {
-                self.setup_worker_cluster(&cluster_config, &token).await?;
+            info!(
+                backend = backend.as_str(),
+                role = if cluster_config.is_main() { "main" } else { "worker" },
+                "assembling cluster discovery backend"
+            );
+            match backend {
+                ClusterBackend::Embedded => {
+                    if cluster_config.is_main() {
+                        self.setup_main_cluster(&cluster_config, &token).await?;
+                    } else {
+                        self.setup_worker_cluster(&cluster_config, &token).await?;
+                    }
+                }
+                ClusterBackend::Etcd => {
+                    // Both roles take the same path: under etcd the node's own
+                    // registration is what differs from embedded, not its role.
+                    #[cfg(feature = "cluster-etcd")]
+                    self.setup_etcd_cluster(&cluster_config, &token).await?;
+                    #[cfg(not(feature = "cluster-etcd"))]
+                    return Err(etcd_feature_missing());
+                }
             }
         }
 
         let mut state = self.build_with_plugins().await?;
 
-        if let Some(reg) = self.cluster_registry.take() {
-            state.set::<Arc<dyn NodeRegistry>>(reg as Arc<dyn NodeRegistry>);
-        }
-
-        if let Some(node_list) = self.cluster_node_list.take() {
-            state.set(ClusterNodeList(node_list));
-        }
+        install_cluster_state(&mut state, std::mem::take(&mut self.cluster_handles));
 
         #[cfg(feature = "metrics")]
         if let Some(handle) = self.metrics_handle.clone() {
@@ -197,7 +308,7 @@ impl Application {
                         health_enabled,
                         &admin_config,
                         telemetry_enabled,
-                    );
+                    )?;
                 }
                 ListenerProtocol::Tcp => {
                     self.start_tcp_listener(listener, &token);
@@ -217,7 +328,13 @@ impl Application {
         // Wait for shutdown
         token.cancelled().await;
 
-        drain_ws_connections(&ws_tracker, &shutdown_config).await;
+        // Draining the cluster registration runs alongside the websocket drain
+        // rather than after it: both are waits for in-flight work, and serialising
+        // them would double the shutdown window for no extra safety.
+        tokio::join!(
+            drain_ws_connections(&ws_tracker, &shutdown_config),
+            self.drain_cluster_registration(Duration::from_secs(cluster_config.drain_wait_secs)),
+        );
         graceful_shutdown(&mut self.registry, &shutdown_config).await;
 
         if let Some(guard) = self.otel_guard.take() {
@@ -235,8 +352,10 @@ impl Application {
     ) -> Result<(), AppError> {
         info!(role = "main", "running in cluster mode as main node");
 
-        let registry = Arc::new(ConnectedRegistry::new());
-        self.cluster_registry = Some(registry.clone());
+        let registry = Arc::new(ConnectedRegistry::new(config.offline_ttl_secs));
+        self.cluster_handles.registry = Some(registry.clone());
+        self.cluster_handles.status_writer = Some(registry.clone());
+        registry.clone().spawn_reaper(token.clone());
 
         let server = ClusterServer::new(
             registry,
@@ -259,12 +378,175 @@ impl Application {
         config: &ClusterPluginConfigs,
         token: &CancellationToken,
     ) -> Result<(), AppError> {
+        let endpoints = self.local_endpoints();
+
+        let conn = ClusterConnection::new(config, endpoints, self.node_metadata.clone());
+        let node_id = conn.node_id().to_string();
+        let cached = conn.cached_nodes();
+        self.cluster_handles.registry = Some(Arc::new(cached.clone()));
+        self.cluster_handles.legacy_cached = Some(cached);
+
+        info!(
+            role = "worker",
+            node_id = %node_id,
+            main = %config.main_address,
+            "running in cluster mode as worker node"
+        );
+
+        conn.connect_once().await?;
+        let _handle = conn.spawn_background(token.clone());
+
+        Ok(())
+    }
+
+    /// Cluster setup for the etcd backend, identical for both roles apart from
+    /// the main node's protocol gateway.
+    ///
+    /// Registration happens before the background tasks start so the first
+    /// keep-alive already covers this node's own lease.
+    #[cfg(feature = "cluster-etcd")]
+    async fn setup_etcd_cluster(
+        &mut self,
+        config: &ClusterPluginConfigs,
+        token: &CancellationToken,
+    ) -> Result<(), AppError> {
+        use rinfra_core::cluster::{NodeInfo, NodeRole, NodeStatus, ServiceRegistrar};
+
+        // Both settings below are honoured under embedded and inert here. Warning
+        // is the point: an operator who tuned them expects them to have an effect,
+        // and silence would leave that belief intact.
+        if config.offline_ttl_secs != ClusterPluginConfigs::default().offline_ttl_secs {
+            warn!(
+                offline_ttl_secs = config.offline_ttl_secs,
+                lease_ttl_secs = config.etcd.lease_ttl_secs,
+                "offline_ttl_secs has no effect under the etcd backend; \
+                 node lifetime is governed by lease_ttl_secs"
+            );
+        }
+        if !config.is_main() && !config.main_address.is_empty() {
+            warn!(
+                main_address = %config.main_address,
+                "main_address is ignored for a worker under the etcd backend; \
+                 no connection to the main node will be opened"
+            );
+        }
+
+        let node_id = if config.node_id.is_empty() {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            config.node_id.clone()
+        };
+        let role = if config.is_main() {
+            NodeRole::Main
+        } else {
+            NodeRole::Worker
+        };
+        let role_label = if config.is_main() { "main" } else { "worker" };
+
+        let registry = EtcdRegistry::connect(&config.etcd).await?;
+
+        let node = NodeInfo {
+            id: node_id.clone(),
+            role,
+            endpoints: self.local_endpoints(),
+            metadata: self.node_metadata.clone(),
+            status: NodeStatus::Online,
+            last_seen_unix_ms: rinfra_core::cluster::now_unix_ms(),
+        };
+        let handle = ServiceRegistrar::register(registry.as_ref(), &node).await?;
+
+        info!(
+            role = role_label,
+            node_id = %node_id,
+            lease_id = handle.liveness_token,
+            lease_ttl_secs = config.etcd.lease_ttl_secs,
+            "registered node in etcd"
+        );
+
+        registry.clone().spawn_background(token.clone());
+
+        // The main node keeps serving the TCP protocol so the language SDKs stay
+        // unchanged; it is a stateless gateway here, reading and writing etcd on
+        // the client's behalf.
+        if config.is_main() {
+            let server = ClusterServer::with_registrar(
+                registry.clone(),
+                registry.clone(),
+                config.cluster_token.clone(),
+                config.ping_interval_secs,
+            );
+            let addr = config.main_address.clone();
+            let cancel = token.clone();
+            tokio::spawn(async move {
+                if let Err(e) = server.run(&addr, cancel).await {
+                    error!(error = %e, "cluster TCP server failed");
+                }
+            });
+        }
+
+        self.cluster_handles.registry = Some(registry.clone());
+        self.cluster_handles.status_writer = Some(registry.clone());
+        self.cluster_handles.backend = Some(registry.clone());
+        self.cluster_etcd = Some(registry);
+
+        Ok(())
+    }
+
+    /// Shutdown sequence for this node's own registration: announce `Draining`,
+    /// let in-flight requests finish, then drop the registration.
+    ///
+    /// A no-op under the embedded backend, where the worker's own protocol
+    /// connection performs the same sequence over TCP.
+    async fn drain_cluster_registration(&mut self, drain_wait: Duration) {
+        #[cfg(feature = "cluster-etcd")]
+        {
+            use rinfra_core::cluster::NodeStatus;
+
+            let Some(etcd) = self.cluster_etcd.take() else {
+                return;
+            };
+
+            if !drain_wait.is_zero() {
+                for node_id in etcd.owned_node_ids().await {
+                    // Overwritten under the existing lease, so no duplicate entry
+                    // appears while the original is still alive.
+                    if let Err(e) = etcd.set_node_status(&node_id, NodeStatus::Draining).await {
+                        // Not retried: lease expiry already cleans up, and holding
+                        // shutdown open for an unreachable etcd helps nobody.
+                        warn!(
+                            node_id = %node_id,
+                            error_code = %e.code,
+                            error = %e.message,
+                            "failed to announce draining to etcd, falling back to lease expiry"
+                        );
+                    }
+                }
+                info!(
+                    drain_wait_secs = drain_wait.as_secs(),
+                    "announced draining, waiting for in-flight requests"
+                );
+                tokio::time::sleep(drain_wait).await;
+            }
+
+            etcd.revoke_all().await;
+            info!("revoked etcd leases held by this node");
+        }
+
+        #[cfg(not(feature = "cluster-etcd"))]
+        let _ = drain_wait;
+    }
+
+    /// This node's advertised endpoints, one per configured listener.
+    ///
+    /// Bind wildcards are rewritten to the hostname so peers receive an address
+    /// they can actually dial.
+    fn local_endpoints(&self) -> Vec<rinfra_core::cluster::Endpoint> {
         let hostname = hostname::get()
             .ok()
             .and_then(|h| h.into_string().ok())
             .unwrap_or_default();
-        let endpoints: Vec<rinfra_core::cluster::Endpoint> = self
-            .config
+
+        self.config
             .plugins
             .net
             .listeners
@@ -282,23 +564,7 @@ impl Application {
                     address,
                 }
             })
-            .collect();
-
-        let conn = ClusterConnection::new(config, endpoints, self.node_metadata.clone());
-        let node_id = conn.node_id().to_string();
-        self.cluster_node_list = Some(conn.node_list());
-
-        info!(
-            role = "worker",
-            node_id = %node_id,
-            main = %config.main_address,
-            "running in cluster mode as worker node"
-        );
-
-        conn.connect_once().await?;
-        let _handle = conn.spawn_background(token.clone());
-
-        Ok(())
+            .collect()
     }
 
     fn start_http_listener(
@@ -311,17 +577,19 @@ impl Application {
         health_enabled: bool,
         _admin_config: &rinfra_core::config::AdminPluginConfigs,
         telemetry_enabled: bool,
-    ) {
+    ) -> Result<(), AppError> {
         let http_opts = listener.http.clone().unwrap_or_default();
 
         // Build middleware registry from config
         let mut mw_registry = rinfra_core::net::middleware::HttpMiddlewareRegistry::new();
+        // Propagated on purpose: a security middleware whose prerequisites are
+        // missing must abort startup rather than be silently skipped.
         let builtin_mws = builtin_http_middlewares(
             &http_opts.middleware,
             metrics_config,
             telemetry_enabled,
             state,
-        );
+        )?;
         for mw in builtin_mws {
             if let Err(e) = mw_registry.register(mw) {
                 warn!(error = %e, "failed to register builtin http middleware");
@@ -414,6 +682,8 @@ impl Application {
                 error!(listener = %name, error = %e, "http listener failed");
             }
         });
+
+        Ok(())
     }
 
     fn start_tcp_listener(&mut self, listener: &ListenerConfig, token: &CancellationToken) {
@@ -638,6 +908,12 @@ impl ApplicationBuilder {
             cfg
         };
 
+        // Runs on every path into `build()` — file, defaults, and a config
+        // injected programmatically via `.config(cfg)` — and before telemetry
+        // starts, so an unusable value fails the process instead of degrading
+        // a component at runtime.
+        rinfra_core::config::validate(&config)?;
+
         let telemetry_init = telemetry::init_telemetry(
             &config.plugins.telemetry,
             &config.app.name,
@@ -692,8 +968,9 @@ impl ApplicationBuilder {
             grpc_services: self.grpc_services,
             trpc_services: self.trpc_services,
             node_metadata: self.node_metadata,
-            cluster_registry: None,
-            cluster_node_list: None,
+            cluster_handles: ClusterHandles::default(),
+            #[cfg(feature = "cluster-etcd")]
+            cluster_etcd: None,
             transform_registry,
             extra_http_middlewares: self.extra_http_middlewares,
             extra_tcp_middlewares: self.extra_tcp_middlewares,
@@ -763,6 +1040,7 @@ async fn graceful_shutdown(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rinfra_core::error::ErrorCode;
 
     #[test]
     fn test_application_builder_default_config() {
@@ -825,5 +1103,198 @@ mod tests {
             .build()
             .unwrap();
         assert!(app.http_routers.contains_key("main"));
+    }
+
+    #[tokio::test]
+    async fn test_worker_app_state_exposes_node_registry() {
+        // Regression guard: worker nodes previously got no `NodeRegistry`, so
+        // `state.node_registry()` returned `None` and callers had to reach for
+        // the raw `ClusterNodeList`.
+        let mut state = AppState::new(RinfraConfig::default());
+        let cached = CachedNodeList::new();
+        cached
+            .replace(vec![
+                test_node("online", rinfra_core::cluster::NodeStatus::Online),
+                test_node("offline", rinfra_core::cluster::NodeStatus::Offline),
+            ])
+            .await;
+
+        install_cluster_state(&mut state, worker_handles(cached));
+
+        let registry = state
+            .node_registry()
+            .expect("worker must expose a node registry");
+        assert_eq!(registry.list_nodes().await.unwrap().len(), 2);
+        let found = registry
+            .discover(&rinfra_core::cluster::DiscoveryFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "online");
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn test_worker_app_state_still_exposes_legacy_node_list() {
+        let mut state = AppState::new(RinfraConfig::default());
+        let cached = CachedNodeList::new();
+        cached
+            .replace(vec![test_node(
+                "w1",
+                rinfra_core::cluster::NodeStatus::Online,
+            )])
+            .await;
+
+        install_cluster_state(&mut state, worker_handles(cached));
+
+        let legacy = state
+            .get::<ClusterNodeList>()
+            .expect("legacy handle must stay available for one release");
+        assert_eq!(legacy.0.read().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_main_app_state_exposes_node_registry() {
+        let mut state = AppState::new(RinfraConfig::default());
+        let registry = Arc::new(ConnectedRegistry::new(60));
+        registry
+            .register(
+                "w1".into(),
+                rinfra_core::cluster::NodeRole::Worker,
+                vec![],
+                HashMap::new(),
+            )
+            .await;
+
+        install_cluster_state(
+            &mut state,
+            ClusterHandles {
+                registry: Some(registry.clone()),
+                status_writer: Some(registry),
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(
+            state
+                .node_registry()
+                .unwrap()
+                .list_nodes()
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn test_standalone_app_state_has_no_node_registry() {
+        let mut state = AppState::new(RinfraConfig::default());
+        install_cluster_state(&mut state, ClusterHandles::default());
+        assert!(state.node_registry().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_embedded_worker_state_has_no_status_writer() {
+        // The admin API reads this absence as "this process cannot service a
+        // status change", so an embedded worker must not publish one.
+        let mut state = AppState::new(RinfraConfig::default());
+
+        install_cluster_state(&mut state, worker_handles(CachedNodeList::new()));
+
+        assert!(state.get::<Arc<dyn NodeStatusWriter>>().is_none());
+    }
+
+    #[test]
+    fn test_embedded_state_has_no_backend_reporter() {
+        // Embedded has no external dependency to report on; the admin API falls
+        // back to the static embedded status when this handle is absent.
+        let mut state = AppState::new(RinfraConfig::default());
+        let registry = Arc::new(ConnectedRegistry::new(60));
+
+        install_cluster_state(
+            &mut state,
+            ClusterHandles {
+                registry: Some(registry.clone()),
+                status_writer: Some(registry),
+                ..Default::default()
+            },
+        );
+
+        assert!(state.get::<Arc<dyn ClusterBackendReporter>>().is_none());
+    }
+
+    #[test]
+    fn test_resolve_backend_default_returns_embedded() {
+        let config = ClusterPluginConfigs::default();
+
+        assert_eq!(resolve_backend(&config).unwrap(), ClusterBackend::Embedded);
+    }
+
+    #[test]
+    fn test_resolve_backend_unknown_value_returns_unsupported() {
+        let config = ClusterPluginConfigs {
+            backend: "consul".into(),
+            ..Default::default()
+        };
+
+        let err = resolve_backend(&config).unwrap_err();
+
+        assert_eq!(err.code, ErrorCode::ClusterBackendUnsupported);
+        assert!(
+            err.message.contains("embedded|etcd"),
+            "the message must list the accepted values, got: {}",
+            err.message
+        );
+    }
+
+    #[cfg(not(feature = "cluster-etcd"))]
+    #[test]
+    fn test_resolve_backend_etcd_without_feature_returns_unsupported() {
+        let config = ClusterPluginConfigs {
+            backend: "etcd".into(),
+            ..Default::default()
+        };
+
+        let err = resolve_backend(&config).unwrap_err();
+
+        assert_eq!(err.code, ErrorCode::ClusterBackendUnsupported);
+        assert!(
+            err.message.contains("--features cluster-etcd"),
+            "the message must carry the command that fixes it, got: {}",
+            err.message
+        );
+    }
+
+    #[cfg(feature = "cluster-etcd")]
+    #[test]
+    fn test_resolve_backend_etcd_with_feature_returns_etcd() {
+        let config = ClusterPluginConfigs {
+            backend: "etcd".into(),
+            ..Default::default()
+        };
+
+        assert_eq!(resolve_backend(&config).unwrap(), ClusterBackend::Etcd);
+    }
+
+    /// Handles as an embedded worker publishes them: a read-only view and the
+    /// legacy list, with no write side.
+    fn worker_handles(cached: CachedNodeList) -> ClusterHandles {
+        ClusterHandles {
+            registry: Some(Arc::new(cached.clone())),
+            legacy_cached: Some(cached),
+            ..Default::default()
+        }
+    }
+
+    fn test_node(id: &str, status: rinfra_core::cluster::NodeStatus) -> rinfra_core::cluster::NodeInfo {
+        rinfra_core::cluster::NodeInfo {
+            id: id.to_string(),
+            role: rinfra_core::cluster::NodeRole::Worker,
+            endpoints: vec![],
+            metadata: HashMap::new(),
+            status,
+            last_seen_unix_ms: 0,
+        }
     }
 }

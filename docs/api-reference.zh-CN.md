@@ -27,10 +27,11 @@
 17. [脚本引擎](#脚本引擎)
 18. [编解码器](#编解码器)
 19. [集群](#集群)
-20. [配置热更新](#配置热更新)
-21. [健康检查](#健康检查)
-22. [错误处理](#错误处理)
-23. [API 响应](#api-响应)
+20. [Admin REST 端点](#admin-rest-端点)
+21. [配置热更新](#配置热更新)
+22. [健康检查](#健康检查)
+23. [错误处理](#错误处理)
+24. [API 响应](#api-响应)
 
 ---
 
@@ -103,7 +104,9 @@ pub struct AppState {
 | `script_engine()` | `Option<&Arc<dyn ScriptEngine>>` | script.* |
 | `script_engines()` | `Option<&ScriptEngineRegistry>` | script.* |
 | `codecs()` | `Option<&CodecRegistry>` | codec.* |
-| `node_registry()` | `Option<&Arc<dyn NodeRegistry>>` | cluster |
+| `node_registry()` | `Option<&Arc<dyn NodeRegistry>>` | cluster（Main **与** Worker 均可用） |
+| `node_status_writer()` | `Option<&Arc<dyn NodeStatusWriter>>` | cluster（`embedded` 下仅 Main；`etcd` 下每个节点都有） |
+| `cluster_backend()` | `Option<&Arc<dyn ClusterBackendReporter>>` | cluster（仅 `etcd` 后端注册；缺失即代表 `embedded`） |
 | `health_checkers()` | `Option<&HealthCheckerRegistry>` | 自动 |
 | `uptime_secs()` | `u64` | — |
 
@@ -561,14 +564,184 @@ pub trait Codec: Send + Sync + 'static {
 
 ### `NodeRegistry` trait
 
+Main 与 Worker 节点都通过 `state.node_registry()` 拿到该句柄，业务代码无需按角色分叉。
+
 ```rust
 #[async_trait]
 pub trait NodeRegistry: Send + Sync + 'static {
-    async fn list_nodes(&self) -> Vec<NodeInfo>;
-    async fn get_node(&self, id: &str) -> Option<NodeInfo>;
-    async fn send_to(&self, node_id: &str, msg: ClusterMessage) -> Result<(), AppError>;
-    async fn broadcast(&self, msg: ClusterMessage) -> Result<(), AppError>;
+    async fn get_node(&self, node_id: &str) -> Result<Option<NodeInfo>, AppError>;
+
+    /// 全量节点，含 `Offline` 与 `Draining`。用于可观测性场景，
+    /// 例如 Admin 节点列表。
+    async fn list_nodes(&self) -> Result<Vec<NodeInfo>, AppError>;
+
+    /// 匹配 `filter` 的 `Online` 节点。路由与负载均衡应使用此方法；
+    /// 返回空列表不算错误。
+    async fn discover(&self, filter: &DiscoveryFilter) -> Result<Vec<NodeInfo>, AppError>;
+
+    /// 匹配 `filter` 的所有节点的端点展平结果。
+    async fn discover_endpoints(&self, filter: &DiscoveryFilter) -> Result<Vec<Endpoint>, AppError>;
 }
+```
+
+`discover()` 与 `discover_endpoints()` 都基于 `list_nodes()` 提供默认实现，既有实现者无需改动即可编译。
+
+### `DiscoveryFilter`
+
+值为 `None` 的字段被忽略。服务标识按约定的元数据键匹配，这些键以常量形式导出，避免与各语言 SDK 的拼写产生漂移。
+
+```rust
+// service.name = "web" 且带 HTTP 端点的 Online 节点
+let filter = DiscoveryFilter::service("web").with_protocol("http");
+let nodes = state.node_registry().unwrap().discover(&filter).await?;
+
+// 约定的元数据键
+METADATA_SERVICE_NAME    // "service.name"
+METADATA_SERVICE_VERSION // "service.version"
+METADATA_SERVICE_ZONE    // "service.zone"
+```
+
+### `NodeStatusWriter` trait
+
+持有权威注册表的节点提供该句柄：`embedded` 后端下仅 Main，`etcd` 后端下每个节点都有。
+
+```rust
+#[async_trait]
+pub trait NodeStatusWriter: Send + Sync + 'static {
+    /// 节点不存在时返回 `CLUSTER_NODE_NOT_FOUND`。
+    async fn set_node_status(&self, node_id: &str, status: NodeStatus) -> Result<(), AppError>;
+}
+```
+
+### `ServiceRegistrar` trait
+
+服务发现的写侧，由持有注册权的后端实现。业务代码通常不需要直接调用它（本节点的注册由 runtime
+在启动时完成），但集群 TCP 网关会把 SDK 的 `Register` 帧转发到该 trait，从而让两种后端共用同一条
+代码路径。
+
+```rust
+#[async_trait]
+pub trait ServiceRegistrar: NodeStatusWriter {
+    /// 注册或覆盖一个节点，返回的句柄中 `liveness_token` 为 etcd 租约 ID
+    /// （`embedded` 后端恒为 `0`）。
+    async fn register(&self, node: &NodeInfo) -> Result<RegistrationHandle, AppError>;
+
+    /// 刷新存活状态：etcd 后端为租约续租，embedded 后端为刷新
+    /// `last_seen_unix_ms`。
+    async fn keep_alive(&self, handle: &RegistrationHandle) -> Result<(), AppError>;
+
+    /// 移除节点。目标不存在不算错误。
+    async fn deregister(&self, node_id: &str) -> Result<(), AppError>;
+}
+```
+
+### 集群 Admin 端点
+
+| 方法 | 路径 | 描述 |
+|------|------|------|
+| GET | `/api/admin/cluster/nodes` | 全量节点（含 `Offline` / `Draining`），每项带 `last_seen_unix_ms`；另含 `mode` 与 `backend` |
+| GET | `/api/admin/cluster/backend` | 本进程实际装配的服务发现后端，以及其数据是否可信 |
+| POST | `/api/admin/cluster/nodes/{node_id}/status` | 手动设置节点状态；请求体 `{ "status": "Online" \| "Offline" \| "Draining" }` |
+
+```bash
+curl -s http://127.0.0.1:8080/api/admin/cluster/nodes | jq
+
+curl -s http://127.0.0.1:8080/api/admin/cluster/backend | jq
+
+# 不重启节点即摘除流量
+curl -s -X POST http://127.0.0.1:8080/api/admin/cluster/nodes/w1/status \
+  -H 'Content-Type: application/json' \
+  -d '{"status":"Draining"}' | jq
+```
+
+`/cluster/nodes` 在既有的 `mode` 与 `nodes` 之外新增 `backend` 字段，取值来自进程实际装配的后端，
+而非直接回显配置：
+
+```json
+{
+  "code": "OK",
+  "data": {
+    "mode": "cluster",
+    "backend": "etcd",
+    "nodes": [ { "id": "w1", "role": "Worker", "status": "Online", "last_seen_unix_ms": 1755000000000, "endpoints": [], "metadata": {} } ]
+  },
+  "message": "ok"
+}
+```
+
+`/cluster/backend` 回答「当前的服务发现数据是否可信」，且不依赖节点列表本身完好。`embedded`
+后端下 etcd 专属字段整体省略——该后端没有 endpoints、namespace 与租约可报告，输出为 null 反而
+会让人误以为有：
+
+```json
+{ "code": "OK", "data": { "backend": "embedded", "healthy": true, "stale": false }, "message": "ok" }
+```
+
+```json
+{
+  "code": "OK",
+  "data": {
+    "backend": "etcd",
+    "healthy": false,
+    "stale": true,
+    "endpoints": ["http://127.0.0.1:2379"],
+    "namespace": "/rinfra",
+    "lease_ttl_secs": 15,
+    "last_sync_unix_ms": 1755000000000
+  },
+  "message": "ok"
+}
+```
+
+`stale` 表示 etcd 不可达、本地镜像可能已过期；此时读取仍会返回最后一份已知节点列表而不是报错，
+因此 `stale` 就是调用方判断「这份数据还能不能信」的依据。`healthy` 取 `stale` 的反面而非另发一次
+探测请求，因为 watch 连接本身已经是本进程对链路故障最敏感的探测器。该响应中不存在承载凭据的字段，
+因此也就不可能泄露凭据。
+
+状态值大小写不敏感。错误码：`CLUSTER_NODE_NOT_FOUND`（404，节点不存在或本进程没有注册表）、`CLUSTER_NODE_STATUS_INVALID`（400，取值不在 `Online` / `Offline` / `Draining` 之内）。
+
+etcd 后端新增的集群错误码：`CLUSTER_ETCD_UNREACHABLE`（503）、`CLUSTER_ETCD_LEASE_EXPIRED`（503）、
+`CLUSTER_ETCD_KEY_CORRUPT`（500）、`CLUSTER_BACKEND_UNSUPPORTED`（500，`backend` 取值未知，
+或在未启用 `--features cluster-etcd` 的二进制中请求了 `etcd`）。
+
+---
+
+## Admin REST 端点
+
+所有 admin 路由都挂载在 `/api/admin` 之下。当 `plugins.admin.auth.enabled: true`
+时，除 `plugins.admin.auth.exclude_paths` 中列出的路径外，每个路由都需要令牌，可通过
+`Authorization: Bearer <token>` 或 `X-Admin-Token: <token>` 传入。不带令牌返回
+`401` / `ADMIN_TOKEN_MISSING`；令牌未知或已过期返回 `401` / `ADMIN_TOKEN_INVALID`。
+排除项按「完全相等」或「按 `/` 段边界」匹配，因此排除 `/api/admin/health` 不会连带
+放行 `/api/admin/healthz-dump`。
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/admin/info` | 包名、版本、rustc 版本、操作系统、架构 |
+| GET | `/api/admin/health` | `status`、`uptime_secs`，以及缓存 / 存储 / 消息总线 / 限流器是否已装配 |
+| GET | `/api/admin/config` | 配置摘要：应用名与版本、监听器列表、集群模式与角色、各插件启用状态 |
+| GET | `/api/admin/plugins` | 全部已知插件及其分类与启用状态 |
+| GET | `/api/admin/extensions` | 扩展注册的 admin 菜单项 |
+| GET | `/api/admin/metrics` | 解析为 JSON 条目的 Prometheus 指标；metrics 插件关闭时为空 |
+| GET | `/api/admin/cache/{key}` | 按 UTF-8 返回单条缓存值；非文本时返回 `<binary N bytes>` |
+| POST | `/api/admin/cache/flush` | 请求清空缓存 |
+| GET | `/api/admin/cluster/nodes` | 节点列表 —— 见 [集群](#集群) |
+| GET | `/api/admin/cluster/backend` | 实际装配的服务发现后端 —— 见 [集群](#集群) |
+| POST | `/api/admin/cluster/nodes/{node_id}/status` | 设置节点状态 —— 见 [集群](#集群) |
+| GET | `/api/admin/tokens` | 列出控制令牌（仅元数据，绝不返回令牌本身） |
+| POST | `/api/admin/tokens` | 创建令牌；明文仅返回一次 |
+| DELETE | `/api/admin/tokens/{id}` | 吊销令牌 |
+| POST | `/api/admin/tokens/root/rotate` | 轮换 root 令牌 |
+
+`/tokens*` 四个路由仅在 admin 鉴权开启时挂载，且都要求 `Root` 令牌；`Admin` 令牌
+会得到 `403` / `FORBIDDEN`。
+
+```bash
+# 已开启鉴权
+curl -s -H 'X-Admin-Token: <token>' http://127.0.0.1:8080/api/admin/info | jq
+
+# 不带令牌：401 ADMIN_TOKEN_MISSING
+curl -s http://127.0.0.1:8080/api/admin/info | jq
 ```
 
 ---

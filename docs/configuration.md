@@ -81,9 +81,6 @@ plugins:
             cors:
               enabled: true
               allow_origins: ["*"]
-              allow_methods: ["GET", "POST", "PUT", "DELETE"]
-              allow_headers: ["*"]
-              max_age_secs: 86400
             request_id:
               enabled: true      # Auto-generate X-Request-Id
             timeout:
@@ -113,6 +110,109 @@ plugins:
         protocol: "grpc"
         bind: "0.0.0.0:9090"
 ```
+
+### plugins.cluster — Cluster
+
+```yaml
+plugins:
+  cluster:
+    mode: cluster              # standalone | cluster
+    role: main                 # main | worker (only used when mode=cluster)
+    node_id: ""                # Worker node ID; auto-generated UUID if empty
+    main_address: "0.0.0.0:7946"  # Main: bind address; worker: main node to connect to
+    cluster_token: "change-me" # Shared secret; must match on main and workers
+    ping_interval_secs: 10     # Heartbeat interval (seconds)
+    offline_ttl_secs: 60       # Main only: Offline retention before eviction (seconds)
+    drain_wait_secs: 10        # Worker only: Draining duration before deregistering (seconds)
+    backend: embedded          # Discovery backend: embedded (default) | etcd
+```
+
+| Field | Applies to | Default | Description |
+| --- | --- | --- | --- |
+| `offline_ttl_secs` | main | `60` | How long a disconnected node is kept in the registry with status `Offline` before the background reaper evicts it. `0` removes the entry immediately on disconnect. Offline nodes remain visible through `list_nodes()` and the admin panel for troubleshooting, but `discover()` never returns them. Ignored by the `etcd` backend. |
+| `drain_wait_secs` | worker | `10` | On shutdown, the worker reports status `Draining` to the main node, waits this long so peers stop routing new traffic to it while in-flight requests finish, and only then sends `Deregister`. `0` skips draining and deregisters immediately. |
+| `backend` | main, worker | `embedded` | Which discovery backend owns the node list. See below. Unknown values fail startup with `CLUSTER_BACKEND_UNSUPPORTED`. |
+
+Shutdown duration: enabling `drain_wait_secs` makes worker shutdown take that
+much longer. In container orchestration, set
+`terminationGracePeriodSeconds` greater than
+`drain_wait_secs + runtime.shutdown.grace_period_secs`, otherwise the
+platform sends `SIGKILL` while the node is still draining and the shutdown
+sequence never reaches `Deregister`.
+
+#### plugins.cluster.etcd — etcd backend
+
+Only read when `backend: etcd`. The `etcd` backend needs the optional
+`cluster-etcd` feature; a binary built without it refuses to start with
+`CLUSTER_BACKEND_UNSUPPORTED` rather than silently falling back:
+
+```bash
+cargo build --features cluster-etcd
+```
+
+```yaml
+plugins:
+  cluster:
+    mode: cluster
+    role: worker
+    backend: etcd
+    etcd:
+      endpoints:                 # Required; empty fails startup
+        - "http://127.0.0.1:2379"
+      namespace: "/rinfra"       # Key prefix; must match on every node
+      lease_ttl_secs: 15         # Liveness TTL
+      connect_timeout_secs: 5    # Per-connection timeout
+      username: ""               # etcd RBAC user; empty when auth is disabled
+      password: ""
+      tls:
+        enabled: false
+        ca_cert_path: ""
+        client_cert_path: ""
+        client_key_path: ""
+        domain_name: ""
+```
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `endpoints` | `[]` | etcd client URLs. Must not be empty, and at least one must answer within `connect_timeout_secs`, or startup fails with `CLUSTER_ETCD_UNREACHABLE`. Starting with an empty node list would make the process report itself healthy while discovering nothing. |
+| `namespace` | `/rinfra` | Key prefix isolating clusters that share one etcd. Nodes live under `<namespace>/nodes/<node_id>`. A missing leading `/` is added and a trailing `/` is stripped, so `rinfra/` and `/rinfra` are the same namespace. |
+| `lease_ttl_secs` | `15` | Liveness TTL of each node's etcd lease. A node killed with `SIGKILL` disappears from every peer within this long. Keep-alive runs every `lease_ttl_secs / 3` (minimum 1 second), so a single lost round trip cannot expire the lease. |
+| `connect_timeout_secs` | `5` | Connect timeout for the etcd client. |
+| `username` / `password` | `""` | Credentials for etcd RBAC. Leave both empty when etcd auth is disabled. Never logged and never included in any admin API response. etcd keeps issued auth tokens in memory only, so restarting etcd invalidates them; the client detects the rejected token, re-authenticates once and replays the request, which keeps reads, writes, leases and watches recovering on their own. |
+| `tls.enabled` | `false` | Enables TLS for the etcd connection. |
+| `tls.ca_cert_path` | `""` | CA certificate used to verify the etcd server. |
+| `tls.client_cert_path` / `tls.client_key_path` | `""` | Client certificate and key; set both to use mTLS. |
+| `tls.domain_name` | `""` | Overrides the domain name verified against the server certificate, for deployments that connect by IP. |
+
+Fields whose meaning changes under `backend: etcd`:
+
+| Field | Behaviour in etcd mode |
+| --- | --- |
+| `main_address` | Main keeps binding it and keeps serving the TCP protocol as a stateless gateway, so the language SDKs need no changes. Rust workers no longer connect to it; a non-empty value on a worker is ignored with a startup `warn`. |
+| `offline_ttl_secs` | Ignored. Liveness is the etcd lease, so `etcd.lease_ttl_secs` decides how long a vanished node stays visible, and there is no Offline reaper. Setting it produces a startup `warn`. |
+| `ping_interval_secs` | Still governs the gateway's TCP ping to SDK clients. Rust-to-Rust liveness is the lease keep-alive instead. |
+
+Backend comparison and when to pick which:
+
+| | `embedded` | `etcd` |
+| --- | --- | --- |
+| Source of truth | Main node's in-memory registry | etcd keyspace |
+| External dependency | None | An etcd cluster |
+| Main node failure | Discovery stops; workers reconnect and re-register | Discovery keeps working; only the SDK gateway is affected |
+| Multiple main nodes | Each owns a private registry, so views diverge | All read the same keyspace and agree |
+| Liveness signal | TCP connection + heartbeat, then `offline_ttl_secs` | etcd lease, `lease_ttl_secs` |
+| Discovery read cost | Cached node list | Local mirror kept current by an etcd watch |
+| Registry outage | Not applicable | Reads keep serving the last known mirror and it is flagged stale; see `GET /api/admin/cluster/backend` |
+| Build | Default | `--features cluster-etcd` |
+
+Choose `embedded` for a single main node, development, and deployments that
+should not carry an extra dependency. Choose `etcd` when discovery must survive
+the loss of the main node, or when more than one main node has to answer with
+the same node list.
+
+Switching backends: mixed clusters are not supported — a node on `embedded`
+cannot see a node on `etcd`, because the two keep their node lists in different
+places. Change `backend` on every node and roll-restart the cluster.
 
 ### plugins.store — Database
 
@@ -178,6 +278,8 @@ plugins:
       enabled: false
       requests_per_second: 100
       burst_size: 200
+      max_keys: 100000         # Max distinct token buckets kept in memory
+      idle_ttl_secs: 300       # Buckets untouched for this long are reclaimed
     redis:
       enabled: false
       url: "redis://127.0.0.1:6379"
@@ -333,12 +435,12 @@ plugins:
       fuel_limit: 1000000
     python:
       enabled: false
-      work_dir: "scripts/python"
       timeout_secs: 30
+      venv_path: ""            # Empty means the system Python
     js:
       enabled: false
-      work_dir: "scripts/js"
       timeout_secs: 30
+      max_heap_mb: 64          # JS runtime heap cap, in MB
 ```
 
 ---
@@ -376,6 +478,50 @@ RINFRA_ROOT_TOKEN=admin-token cargo run
 
 ---
 
+## Startup validation and unknown keys
+
+Two checks run while the configuration is loaded.
+
+**Numeric validation.** `ApplicationBuilder::build()` validates the merged
+configuration before telemetry is initialised. Fields where `0` has no usable
+meaning — intervals, timeouts, capacities, pool sizes — must be greater than
+zero whenever the section owning them is enabled; a section with
+`enabled: false` is skipped. All violations are collected and reported as one
+`CONFIG_VALIDATION_FAILED` error, each entry naming the full config path and
+the rejected value:
+
+```text
+CONFIG_VALIDATION_FAILED: plugins.mq.memory.channel_capacity must be greater than 0, got 0
+```
+
+Validated paths:
+
+| Path | Checked when |
+|------|--------------|
+| `plugins.net.listeners[<name>].ws.ping_interval_secs` / `ping_timeout_secs` | http listener with `ws.enabled: true` |
+| `plugins.cluster.ping_interval_secs` | `mode: cluster` |
+| `plugins.cluster.etcd.lease_ttl_secs` | `backend: etcd` |
+| `plugins.mq.memory.channel_capacity` | `backend: memory` |
+| `plugins.timer.simple.max_concurrent` | `timer.enabled: true` |
+| `plugins.store.{postgres,mysql,sqlite}.max_connections` | that backend is enabled |
+| `plugins.ratelimit.memory.requests_per_second` / `burst_size` / `max_keys` / `idle_ttl_secs` | `memory.enabled: true` |
+| `plugins.ratelimit.redis.window_secs` | `redis.enabled: true` |
+
+**Unknown keys.** serde silently drops keys that map to no field, so a typo
+used to be invisible. Loading now compares the raw document against the parsed
+model and logs a single `WARN` naming the ignored paths:
+
+```text
+WARN unknown config keys ignored (they have no effect) count=1 keys=plugins.net.listeners[0].http.middleware.cors.allow_methods
+```
+
+Only paths are logged, never values, because configuration can hold secrets.
+Anything under `business` is exempt, since that section is a free-form
+extension point. This stays a warning rather than a hard failure so a config
+written for a newer build still boots.
+
+---
+
 ## Feature Flags
 
 Some plugins require the corresponding Cargo feature to be enabled:
@@ -387,3 +533,4 @@ Some plugins require the corresponding Cargo feature to be enabled:
 | `nats` | NATS JetStream MQ |
 | `redis-mq` | Redis Streams MQ |
 | `telemetry` | OpenTelemetry tracing |
+| `cluster-etcd` | etcd service-discovery backend (`plugins.cluster.backend: etcd`) |

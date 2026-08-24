@@ -39,7 +39,7 @@ Application::build()
 
 | Plugin | AppState accessor | Backend | Feature |
 |--------|-------------------|---------|---------|
-| `store.postgres` | `state.store()` / `state.db()` | PostgreSQL (sqlx) | — |
+| `store.postgres` | `state.store()` / `state.db()` | PostgreSQL (sqlx) | `postgres` |
 | `store.mysql` | `state.store()` / `state.db()` | MySQL (sqlx) | `mysql` |
 | `store.sqlite` | `state.store()` / `state.db()` | SQLite (sqlx) | `sqlite` |
 
@@ -147,6 +147,38 @@ let handle = lock.acquire("my-resource", Duration::from_secs(10)).await?;
 // ... critical section ...
 lock.release(&handle).await?;
 ```
+
+### Service discovery
+
+| Backend | AppState accessor | Source of truth |
+|---------|-------------------|-----------------|
+| `cluster` (embedded, default) | `state.node_registry()` | Main node's in-memory registry |
+| `cluster` (etcd) | `state.node_registry()` | etcd keyspace under `<namespace>/nodes/` |
+
+Selected by `plugins.cluster.backend`. Both backends expose the same
+`NodeRegistry` / `NodeStatusWriter` traits and the same TCP protocol, so
+application code and the language SDKs do not change when you switch:
+
+```rust
+let registry = state.node_registry().unwrap();
+let online = registry.discover(&DiscoveryFilter::default()).await?;   // Online nodes only
+let all = registry.list_nodes().await?;                              // includes Offline / Draining
+```
+
+| | `embedded` | `etcd` |
+| --- | --- | --- |
+| External dependency | None | An etcd cluster |
+| Main node failure | Discovery stops until workers reconnect | Discovery keeps working |
+| Multiple main nodes | Views diverge (private registries) | Views agree (shared keyspace) |
+| Liveness signal | TCP heartbeat, then `offline_ttl_secs` | etcd lease, `lease_ttl_secs` |
+| Registry outage | Not applicable | Last known node list is served and flagged stale |
+| Build | Default | `--features cluster-etcd` |
+
+Pick `embedded` for a single main node, for development, and wherever an extra
+dependency is unwelcome. Pick `etcd` when discovery must survive losing the main
+node, or when several main nodes must answer with the same node list. Mixed
+clusters are not supported: change `backend` everywhere and roll-restart. Full
+field reference: [configuration.md](configuration.md#pluginsclusteretcd--etcd-backend).
 
 ### Timer
 
@@ -295,6 +327,55 @@ let decoded = json.decode::<MyStruct>(&bytes)?;
 | `audit` | TCP connect/disconnect audit (automatic) |
 
 Customize via `ApplicationBuilder::tcp_middleware()`.
+
+---
+
+## Cargo features
+
+Backends that pull in a heavy dependency sit behind a Cargo feature on
+`rinfra-plugins`. Everything without a feature is always compiled in:
+`mq.memory`, `ratelimit.memory`, `lock` (memory), `codec.json`, `file_store.local`,
+`audit.file`, `i18n.file`, `config_watch`, `script.*`, `health`, and the embedded
+cluster registry.
+
+| Feature | Enables | Extra dependency | In `default` |
+|---------|---------|------------------|--------------|
+| `postgres` | `store.postgres` | `sqlx` (postgres driver) | no |
+| `mysql` | `store.mysql` | `sqlx` + `sqlx/mysql` | no |
+| `sqlite` | `store.sqlite` | `sqlx` + `sqlx/sqlite` | no |
+| `memory-cache` | `cache.memory`, L1 of `cache.multilevel` | `moka` | yes |
+| `redis` | `cache.redis`, `lock` (redis), `ratelimit.redis`, L2 of `cache.multilevel` | `redis` | no |
+| `nats` | `mq.nats` | `async-nats` | no |
+| `redis-mq` | `mq.redis_streams` (implies `redis`) | `redis` | no |
+| `grpc` | gRPC server and gRPC health service | `tonic`, `tonic-health`, `prost-types` | no |
+| `cluster-etcd` | etcd service discovery backend | `etcd-client` | no |
+| `http-client` | `state.http_client()`, CLI HTTP runner | `reqwest` | yes |
+| `jwt-auth` | `auth` HTTP middleware | `jsonwebtoken` | yes |
+| `metrics` | `metrics` plugin and the `/metrics` endpoint | `metrics-exporter-prometheus` | yes |
+| `telemetry` | `telemetry` plugin, OTLP trace export | `opentelemetry*`, `tracing-opentelemetry` | no |
+| `crypto` | `crypto.aesgcm` and the key providers | `aes-gcm` | yes |
+| `compress` | LZ4 / gzip compression helpers | `lz4_flex`, `flate2` | yes |
+| `timer` | `timer.simple` (Delay / Interval / Cron) | `cron` | yes |
+| `codec-msgpack` | `codec.msgpack` | `rmp-serde` | yes |
+| `codec-protobuf` | `codec.protobuf` | `prost`, `prost-types` | yes |
+
+Two aggregate features combine the 18 leaf features above:
+
+| Aggregate | Composition |
+|-----------|-------------|
+| `default` | `memory-cache`, `metrics`, `http-client`, `jwt-auth`, `compress`, `timer`, `crypto`, `codec-msgpack`, `codec-protobuf` |
+| `full` | all 18: `default` plus `postgres`, `mysql`, `sqlite`, `redis`, `redis-mq`, `nats`, `grpc`, `cluster-etcd`, `telemetry` |
+
+```bash
+# default set
+cargo build -p rinfra-plugins
+
+# every backend
+cargo build -p rinfra-plugins --features full
+
+# Postgres store + Redis cache only
+cargo build -p rinfra-plugins --no-default-features --features postgres,redis
+```
 
 ---
 

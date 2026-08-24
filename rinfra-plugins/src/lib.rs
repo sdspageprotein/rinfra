@@ -35,7 +35,9 @@ pub use cache::MemoryCache;
 pub use cache::MultilevelCache;
 #[cfg(feature = "redis")]
 pub use cache::RedisCache;
-pub use cluster::{ClusterConnection, ClusterServer, ConnectedRegistry, ConnectionHandle};
+pub use cluster::{
+    CachedNodeList, ClusterConnection, ClusterServer, ConnectedRegistry, ConnectionHandle,
+};
 #[cfg(feature = "codec-protobuf")]
 pub use codec::ProtobufCodec;
 #[cfg(feature = "codec-msgpack")]
@@ -63,6 +65,7 @@ pub use lock::InMemoryLock;
 #[cfg(feature = "redis")]
 pub use lock::RedisLock;
 pub use resilience::{with_circuit_breaker, with_retry, with_retry_and_breaker};
+#[allow(deprecated)]
 pub use runtime::{Application, ClusterNodeList};
 pub use script::{JsEngine, PythonEngine, WasmEngine};
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]

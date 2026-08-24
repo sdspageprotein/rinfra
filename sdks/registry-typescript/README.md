@@ -19,9 +19,19 @@ The package throws a clear runtime error for non-Node environments.
 
 Exports:
 
-- `Resolver`: filters endpoints by `protocol` (default `grpc`) and metadata
+- `Resolver`: filters endpoints by node status, `protocol` (default `grpc`) and metadata
 - `RpcInvoker`: unary invocation by endpoint and by service
 - `RpcError` / `RpcErrorCode`: normalized errors (`not_found`, `timeout`, etc.)
+
+### Discovery Filtering
+
+`Resolver` applies three filters, in order:
+
+1. **Node status** — only `Online` nodes are candidates. `Offline` and `Draining` nodes are skipped so the SDK never dials a node that is shutting down or already gone. Comparison is case-insensitive, and a node whose `status` is missing or empty is treated as `Online` (keeps compatibility with older main nodes that do not report the field).
+2. **Metadata** — `ResolveOptions.service`, `serviceVersion` and `zone` are matched against the reserved metadata keys `service.name`, `service.version` and `service.zone`. Use exactly these keys when registering, since the Rust side and all four SDKs agree on them.
+3. **Protocol** — `ResolveOptions.protocol` is matched against `RpcEndpoint.protocol`, case-insensitively, defaulting to `grpc`.
+
+When nothing matches, `list()` and `resolve()` reject with an `RpcError` whose code is `not_found`.
 
 Example:
 

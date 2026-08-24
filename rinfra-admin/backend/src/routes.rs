@@ -8,9 +8,12 @@ use axum::routing::{get, post, delete};
 use axum::{Extension, Json, Router};
 use rinfra_core::appstate::AppState;
 use rinfra_core::audit::{AuditEvent, AuditLogger, AuditOutcome};
+use rinfra_core::cluster::{ClusterBackendStatus, NodeStatus};
 use rinfra_core::config::RinfraConfig;
+use rinfra_core::error::{AppError, ErrorCode};
 use rinfra_core::response::ApiResponse;
 use serde::{Deserialize, Serialize};
+use tracing::info;
 
 use crate::auth::{AdminRole, AdminTokenInfo, AdminTokenStore};
 
@@ -21,6 +24,11 @@ pub fn admin_routes() -> Router<Arc<AppState>> {
         .route("/config", get(config_handler))
         .route("/plugins", get(plugins_handler))
         .route("/cluster/nodes", get(cluster_nodes_handler))
+        .route("/cluster/backend", get(cluster_backend_handler))
+        .route(
+            "/cluster/nodes/{node_id}/status",
+            post(cluster_node_status_handler),
+        )
         .route("/cache/{key}", get(cache_get_handler))
         .route("/cache/flush", post(cache_flush_handler))
         .route("/metrics", get(metrics_handler))
@@ -225,6 +233,11 @@ async fn plugins_handler(
 #[derive(Debug, Serialize)]
 struct ClusterNodeView {
     mode: String,
+    /// Discovery backend actually in use by this process, `embedded` or `etcd`.
+    ///
+    /// Reported from runtime state rather than echoed from config so it reflects
+    /// what was assembled, which is the question an operator is really asking.
+    backend: String,
     nodes: Vec<ClusterNodeInfo>,
 }
 
@@ -233,6 +246,10 @@ struct ClusterNodeInfo {
     id: String,
     role: String,
     status: String,
+    /// Wall-clock milliseconds of the last successful interaction. `0` means the
+    /// node has not been seen since this process started, or was reported by a
+    /// peer that predates the field.
+    last_seen_unix_ms: u64,
     endpoints: Vec<ClusterEndpointInfo>,
     metadata: std::collections::HashMap<String, String>,
 }
@@ -247,15 +264,20 @@ async fn cluster_nodes_handler(
     State(state): State<Arc<AppState>>,
 ) -> Json<ApiResponse<ClusterNodeView>> {
     let mode = state.config.plugins.cluster.mode.clone();
+    let backend = current_backend_status(&state).backend;
 
     let nodes = if let Some(registry) = state.node_registry() {
+        // `list_nodes()` rather than `discover()`: the admin surface must keep
+        // showing Offline and Draining nodes, which is exactly what operators
+        // need during an incident.
         match registry.list_nodes().await {
             Ok(list) => list
                 .into_iter()
                 .map(|n| ClusterNodeInfo {
                     id: n.id,
                     role: format!("{:?}", n.role),
-                    status: format!("{:?}", n.status),
+                    status: n.status.as_str().to_string(),
+                    last_seen_unix_ms: n.last_seen_unix_ms,
                     endpoints: n
                         .endpoints
                         .into_iter()
@@ -273,7 +295,90 @@ async fn cluster_nodes_handler(
         vec![]
     };
 
-    Json(ApiResponse::success(ClusterNodeView { mode, nodes }))
+    Json(ApiResponse::success(ClusterNodeView {
+        mode,
+        backend,
+        nodes,
+    }))
+}
+
+/// Backend status of this process, falling back to the embedded description when
+/// no reporter is published.
+///
+/// The fallback is what keeps this endpoint answerable on every node: only a
+/// backend with an external dependency has anything to report, and its absence
+/// is itself the answer "embedded, nothing to be unreachable".
+fn current_backend_status(state: &AppState) -> ClusterBackendStatus {
+    state
+        .cluster_backend()
+        .map(|reporter| reporter.backend_status())
+        .unwrap_or_else(ClusterBackendStatus::embedded)
+}
+
+/// Backend type, dependency health and mirror freshness.
+///
+/// Deliberately separate from `/cluster/nodes`: during an incident the question
+/// "is my discovery data trustworthy" needs an answer that does not depend on the
+/// node list itself being intact.
+async fn cluster_backend_handler(
+    State(state): State<Arc<AppState>>,
+) -> Json<ApiResponse<ClusterBackendStatus>> {
+    Json(ApiResponse::success(current_backend_status(&state)))
+}
+
+#[derive(Debug, Deserialize)]
+struct ClusterNodeStatusReq {
+    status: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ClusterNodeStatusResult {
+    node_id: String,
+    status: String,
+}
+
+/// Manual status override, used to pull a node out of (or back into) rotation
+/// without restarting it.
+async fn cluster_node_status_handler(
+    State(state): State<Arc<AppState>>,
+    Path(node_id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<ClusterNodeStatusReq>,
+) -> Result<Json<ApiResponse<ClusterNodeStatusResult>>, AppError> {
+    // Parsed before the registry lookup so an invalid value yields 400 rather
+    // than 404 on a standalone node.
+    let status = NodeStatus::parse(&req.status)?;
+
+    let writer = state.node_status_writer().ok_or_else(|| {
+        AppError::new(
+            ErrorCode::ClusterNodeNotFound,
+            format!(
+                "node {node_id} is not present in registry: this process ({} mode) owns no cluster registry",
+                state.config.plugins.cluster.mode
+            ),
+        )
+    })?;
+
+    writer.set_node_status(&node_id, status).await?;
+
+    // Manual intervention must leave a trace. `request_id` comes from the caller's
+    // `x-request-id` header when present; the built-in middleware only stamps the
+    // response, so there is nothing to read when the caller omits it.
+    info!(
+        node_id = %node_id,
+        status = status.as_str(),
+        request_id = headers
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("-"),
+        operation = "cluster.node.status.update",
+        "cluster node status updated via admin api"
+    );
+
+    Ok(Json(ApiResponse::success(ClusterNodeStatusResult {
+        node_id,
+        status: status.as_str().to_string(),
+    })))
 }
 
 #[derive(Debug, Serialize)]
@@ -800,5 +905,297 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["data"]["mode"], "standalone");
         assert!(json["data"]["nodes"].as_array().unwrap().is_empty());
+    }
+
+    // --- cluster node status ------------------------------------------------
+
+    /// Builds an app backed by a main-node registry holding a single online node.
+    async fn cluster_app() -> Router {
+        use rinfra_core::cluster::{NodeRegistry, NodeRole, NodeStatusWriter};
+        use rinfra_plugins::ConnectedRegistry;
+
+        let registry = Arc::new(ConnectedRegistry::new(60));
+        registry
+            .register(
+                "w1".to_string(),
+                NodeRole::Worker,
+                vec![rinfra_core::cluster::Endpoint {
+                    protocol: "http".into(),
+                    address: "10.0.0.1:8081".into(),
+                }],
+                std::collections::HashMap::new(),
+            )
+            .await;
+
+        let mut config = RinfraConfig::default();
+        config.plugins.cluster.mode = "cluster".to_string();
+        config.plugins.cluster.role = "main".to_string();
+
+        let mut state = AppState::new(config);
+        state.set::<Arc<dyn NodeRegistry>>(registry.clone() as Arc<dyn NodeRegistry>);
+        state.set::<Arc<dyn NodeStatusWriter>>(registry as Arc<dyn NodeStatusWriter>);
+
+        Router::new()
+            .nest("/api/admin", admin_routes())
+            .with_state(Arc::new(state))
+    }
+
+    fn status_request(node_id: &str, body: &str) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(format!("/api/admin/cluster/nodes/{node_id}/status"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_cluster_nodes_returns_last_seen_field() {
+        let response = cluster_app()
+            .await
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/cluster/nodes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let node = &json["data"]["nodes"][0];
+        assert_eq!(node["id"], "w1");
+        assert_eq!(node["status"], "Online");
+        assert!(
+            node["last_seen_unix_ms"].as_u64().unwrap() > 0,
+            "a just-registered node must carry a last-seen timestamp"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cluster_nodes_response_includes_backend_field() {
+        let response = cluster_app()
+            .await
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/cluster/nodes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["data"]["backend"], "embedded");
+        // Pre-existing fields must survive the addition untouched.
+        assert_eq!(json["data"]["mode"], "cluster");
+        assert_eq!(json["data"]["nodes"][0]["id"], "w1");
+    }
+
+    /// Reporter standing in for a live etcd backend, so these tests need neither
+    /// the `cluster-etcd` feature nor a running etcd.
+    struct FakeEtcdReporter {
+        stale: bool,
+    }
+
+    impl rinfra_core::cluster::ClusterBackendReporter for FakeEtcdReporter {
+        fn backend_status(&self) -> ClusterBackendStatus {
+            ClusterBackendStatus {
+                backend: "etcd".to_string(),
+                healthy: !self.stale,
+                stale: self.stale,
+                endpoints: Some(vec!["http://127.0.0.1:2379".to_string()]),
+                namespace: Some("/rinfra/prod".to_string()),
+                lease_ttl_secs: Some(15),
+                last_sync_unix_ms: Some(1_700_000_000_000),
+            }
+        }
+    }
+
+    async fn etcd_app(stale: bool) -> Router {
+        use rinfra_core::cluster::ClusterBackendReporter;
+
+        let mut config = RinfraConfig::default();
+        config.plugins.cluster.mode = "cluster".to_string();
+        config.plugins.cluster.backend = "etcd".to_string();
+
+        let mut state = AppState::new(config);
+        state.set::<Arc<dyn ClusterBackendReporter>>(Arc::new(FakeEtcdReporter { stale }));
+
+        Router::new()
+            .nest("/api/admin", admin_routes())
+            .with_state(Arc::new(state))
+    }
+
+    async fn backend_body(app: Router) -> (serde_json::Value, String) {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/cluster/backend")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let raw = String::from_utf8(bytes.to_vec()).unwrap();
+        (serde_json::from_str(&raw).unwrap(), raw)
+    }
+
+    #[tokio::test]
+    async fn test_cluster_backend_endpoint_embedded_omits_etcd_fields() {
+        let (json, _) = backend_body(cluster_app().await).await;
+
+        assert_eq!(json["code"], "OK");
+        assert_eq!(json["data"]["backend"], "embedded");
+        assert_eq!(json["data"]["healthy"], true);
+        assert_eq!(json["data"]["stale"], false);
+        // Absent rather than null: emitting nulls would suggest the embedded
+        // backend has endpoints and a lease it simply failed to report.
+        for field in ["endpoints", "namespace", "lease_ttl_secs", "last_sync_unix_ms"] {
+            assert!(
+                json["data"].get(field).is_none(),
+                "embedded status must omit {field}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cluster_backend_endpoint_etcd_reports_stale_flag() {
+        let (json, _) = backend_body(etcd_app(true).await).await;
+
+        assert_eq!(json["data"]["backend"], "etcd");
+        assert_eq!(json["data"]["stale"], true);
+        assert_eq!(
+            json["data"]["healthy"], false,
+            "a stale mirror means the backend itself is unhealthy"
+        );
+        assert_eq!(json["data"]["namespace"], "/rinfra/prod");
+        assert_eq!(json["data"]["lease_ttl_secs"], 15);
+        assert_eq!(json["data"]["last_sync_unix_ms"], 1_700_000_000_000u64);
+    }
+
+    #[tokio::test]
+    async fn test_cluster_backend_endpoint_response_omits_credentials() {
+        let (_, raw) = backend_body(etcd_app(false).await).await;
+
+        for secret in ["username", "password", "user", "pass"] {
+            assert!(
+                !raw.contains(secret),
+                "backend status must not carry credentials, found {secret} in {raw}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cluster_node_status_valid_draining_returns_ok() {
+        let app = cluster_app().await;
+        let response = app
+            .clone()
+            .oneshot(status_request("w1", r#"{"status":"Draining"}"#))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], "OK");
+        assert_eq!(json["data"]["node_id"], "w1");
+        assert_eq!(json["data"]["status"], "Draining");
+
+        // The change is observable through the node list.
+        let listed = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/cluster/nodes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = listed.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["data"]["nodes"][0]["status"], "Draining");
+    }
+
+    #[tokio::test]
+    async fn test_cluster_node_status_lowercase_value_returns_ok() {
+        // SDKs serialize enums with differing casing, so the API must not care.
+        let response = cluster_app()
+            .await
+            .oneshot(status_request("w1", r#"{"status":"draining"}"#))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["data"]["status"], "Draining");
+    }
+
+    #[tokio::test]
+    async fn test_cluster_node_status_unknown_node_returns_404() {
+        let response = cluster_app()
+            .await
+            .oneshot(status_request("ghost", r#"{"status":"Draining"}"#))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], "CLUSTER_NODE_NOT_FOUND");
+        assert!(json["data"].is_null());
+        assert!(json["message"].as_str().unwrap().contains("ghost"));
+    }
+
+    #[tokio::test]
+    async fn test_cluster_node_status_invalid_value_returns_400() {
+        let app = cluster_app().await;
+        let response = app
+            .clone()
+            .oneshot(status_request("w1", r#"{"status":"Sleeping"}"#))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], "CLUSTER_NODE_STATUS_INVALID");
+        assert!(json["data"].is_null());
+        let message = json["message"].as_str().unwrap();
+        assert!(message.contains("Online|Offline|Draining"));
+        assert!(message.contains("Sleeping"));
+
+        // A rejected request must not change the node.
+        let listed = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/cluster/nodes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = listed.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["data"]["nodes"][0]["status"], "Online");
+    }
+
+    #[tokio::test]
+    async fn test_cluster_node_status_standalone_mode_returns_404() {
+        // No registry exists in standalone mode, so there is nothing to update.
+        let response = app()
+            .oneshot(status_request("w1", r#"{"status":"Draining"}"#))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], "CLUSTER_NODE_NOT_FOUND");
+        assert!(json["message"].as_str().unwrap().contains("standalone"));
     }
 }

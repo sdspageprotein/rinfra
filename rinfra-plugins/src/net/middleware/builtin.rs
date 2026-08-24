@@ -307,12 +307,16 @@ fn build_cors_layer(config: &CorsConfig) -> CorsLayer {
 /// Build a middleware registry from config, populating all enabled builtin middleware.
 ///
 /// `metrics_handle`: pre-initialized prometheus handle (pass `None` to skip metrics middleware).
+///
+/// Returns an error when a middleware is enabled but its prerequisites are
+/// missing, so that a misconfigured security middleware stops startup instead of
+/// degrading into an unprotected service.
 pub fn builtin_http_middlewares(
     middleware_config: &MiddlewareConfig,
     metrics_config: &MetricsConfig,
     telemetry_enabled: bool,
     app_state: &Arc<rinfra_core::appstate::AppState>,
-) -> Vec<Arc<dyn HttpMiddleware>> {
+) -> Result<Vec<Arc<dyn HttpMiddleware>>, AppError> {
     let mut mws: Vec<Arc<dyn HttpMiddleware>> = Vec::new();
 
     #[cfg(feature = "metrics")]
@@ -329,14 +333,23 @@ pub fn builtin_http_middlewares(
 
     #[cfg(feature = "jwt-auth")]
     if middleware_config.auth.enabled {
-        let secret =
-            std::env::var(&middleware_config.auth.jwt_secret_env).unwrap_or_else(|_| {
-                tracing::warn!(
-                    env = %middleware_config.auth.jwt_secret_env,
-                    "JWT secret env not set"
-                );
-                String::new()
-            });
+        // Fail closed. The previous fallback substituted an empty secret, which
+        // let anyone sign their own HS256 token and pass verification — the
+        // caller asked for auth and silently got none.
+        let env_name = &middleware_config.auth.jwt_secret_env;
+        let secret = std::env::var(env_name).unwrap_or_default();
+        if secret.trim().is_empty() {
+            tracing::error!(
+                env = %env_name,
+                code = %ErrorCode::AuthJwtSecretMissing,
+                "JWT secret env var is unset or blank, refusing to enable auth with an empty secret"
+            );
+            return Err(AppError::new(
+                ErrorCode::AuthJwtSecretMissing,
+                format!("middleware.auth is enabled but env var {env_name} is unset or blank"),
+            ));
+        }
+        tracing::info!(env = %env_name, "JWT secret loaded from environment");
         mws.push(Arc::new(AuthHttpMiddleware::new(Arc::new(AuthState {
             secret,
             exclude_paths: middleware_config.auth.exclude_paths.clone(),
@@ -387,5 +400,105 @@ pub fn builtin_http_middlewares(
         mws.push(Arc::new(I18nErrorHttpMiddleware::new(i18n.clone())));
     }
 
-    mws
+    Ok(mws)
+}
+
+#[cfg(all(test, feature = "jwt-auth"))]
+mod tests {
+    use super::*;
+    use rinfra_core::appstate::AppState;
+    use rinfra_core::config::{AuthMiddlewareConfig, RinfraConfig};
+
+    /// Process-wide env vars are shared state: running these in parallel lets one
+    /// test clear another's value between `set_var` and the assertion.
+    static ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Ignores poisoning: a panic in one env test must not cascade into the rest.
+    fn env_guard() -> std::sync::MutexGuard<'static, ()> {
+        ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    const TEST_ENV: &str = "RINFRA_TEST_BUILTIN_JWT_SECRET";
+
+    fn config_with_auth(enabled: bool) -> MiddlewareConfig {
+        MiddlewareConfig {
+            auth: AuthMiddlewareConfig {
+                enabled,
+                jwt_secret_env: TEST_ENV.to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn build(config: &MiddlewareConfig) -> Result<Vec<Arc<dyn HttpMiddleware>>, AppError> {
+        let state = Arc::new(AppState::new(RinfraConfig::default()));
+        builtin_http_middlewares(config, &MetricsConfig::default(), false, &state)
+    }
+
+    fn has_auth(mws: &[Arc<dyn HttpMiddleware>]) -> bool {
+        mws.iter().any(|m| m.name() == "auth")
+    }
+
+    #[test]
+    fn test_builtin_http_middlewares_secret_present_returns_auth_middleware() {
+        let _guard = env_guard();
+        unsafe { std::env::set_var(TEST_ENV, "a-real-secret") };
+        let result = build(&config_with_auth(true));
+        unsafe { std::env::remove_var(TEST_ENV) };
+
+        let mws = result.expect("a present secret must assemble successfully");
+        assert!(has_auth(&mws), "auth middleware must be installed");
+    }
+
+    #[test]
+    fn test_builtin_http_middlewares_secret_unset_returns_jwt_secret_missing() {
+        let _guard = env_guard();
+        unsafe { std::env::remove_var(TEST_ENV) };
+        let err = build(&config_with_auth(true))
+            .err()
+            .expect("a missing secret must fail closed");
+        assert_eq!(err.code, ErrorCode::AuthJwtSecretMissing);
+        assert_eq!(err.code.as_str(), "AUTH_JWT_SECRET_MISSING");
+        assert!(
+            err.message.contains(TEST_ENV),
+            "message must name the env var: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn test_builtin_http_middlewares_secret_blank_returns_jwt_secret_missing() {
+        let _guard = env_guard();
+        unsafe { std::env::set_var(TEST_ENV, "   \t  ") };
+        let result = build(&config_with_auth(true));
+        unsafe { std::env::remove_var(TEST_ENV) };
+
+        let err = result.err().expect("a blank secret must fail closed");
+        assert_eq!(err.code, ErrorCode::AuthJwtSecretMissing);
+    }
+
+    #[test]
+    fn test_builtin_http_middlewares_auth_disabled_ignores_env() {
+        let _guard = env_guard();
+        unsafe { std::env::remove_var(TEST_ENV) };
+        let mws = build(&config_with_auth(false))
+            .expect("disabled auth must not require a secret");
+        assert!(
+            !has_auth(&mws),
+            "auth middleware must not be installed when disabled"
+        );
+    }
+
+    #[test]
+    fn test_builtin_http_middlewares_error_message_excludes_secret_value() {
+        let _guard = env_guard();
+        unsafe { std::env::set_var(TEST_ENV, " ") };
+        let result = build(&config_with_auth(true));
+        unsafe { std::env::remove_var(TEST_ENV) };
+
+        let err = result.err().expect("a blank secret must fail closed");
+        // The env var name is expected; the value must never be echoed.
+        assert!(!err.message.contains("a-real-secret"));
+    }
 }

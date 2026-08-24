@@ -11,9 +11,19 @@ Java SDK for registering non-Rust services into rinfra cluster and resolving RPC
 
 The SDK includes:
 
-- `Resolver`: endpoint filtering by protocol (`grpc` default) and metadata
+- `Resolver`: endpoint filtering by node status, protocol (`grpc` default) and metadata
 - `RpcInvoker`: unary invocation by endpoint or by service (resolve + invoke)
 - `RpcError` / `RpcErrorCode`: normalized SDK error model
+
+### Discovery Filtering
+
+`Resolver` applies three filters, in order:
+
+1. **Node status** — only `Online` nodes are candidates. `Offline` and `Draining` nodes are skipped so the SDK never dials a node that is shutting down or already gone. Comparison is case-insensitive (`equalsIgnoreCase`), and a node whose `status` is `null` or blank is treated as `Online` (keeps compatibility with older main nodes that do not report the field). The three-argument `NodeInfo` constructor still exists and defaults the status to `NodeInfo.STATUS_ONLINE`.
+2. **Metadata** — `ResolveOptions.service()`, `serviceVersion()` and `zone()` are matched against the reserved metadata keys `service.name`, `service.version` and `service.zone`. Use exactly these keys when registering, since the Rust side and all four SDKs agree on them.
+3. **Protocol** — `ResolveOptions.protocol()` is matched against `Endpoint.protocol()`, case-insensitively, defaulting to `grpc`.
+
+When nothing matches, `list()` and `resolve()` throw `RpcError` with code `NOT_FOUND`.
 
 Example:
 

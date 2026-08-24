@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use rinfra_core::appstate::AppState;
+use rinfra_core::error::{AppError, ErrorCode};
 use tower_http::services::{ServeDir, ServeFile};
 
 pub use auth::{AdminAuthLayer, AdminRole, AdminTokenInfo, AdminTokenRecord, AdminTokenStore};
@@ -78,18 +79,32 @@ impl AdminBuilder {
 
     /// Enable admin auth from config — bootstraps the token store automatically.
     /// Generates a root token on first run (printed to stderr).
+    ///
+    /// Fails closed: when `config.enabled` is true but the token store cannot be
+    /// bootstrapped, this returns an error instead of quietly leaving
+    /// `token_store` as `None`, which would publish every `/api/admin` route
+    /// (including `/config` and `/tokens`) without authentication.
     pub fn with_auth_config(
         self,
         config: &rinfra_core::config::AdminAuthConfig,
-    ) -> Self {
+    ) -> Result<Self, AppError> {
+        // An explicitly disabled auth is a valid configuration: do not inspect
+        // any precondition and do not refuse to start.
         if !config.enabled {
-            return self;
+            return Ok(self);
         }
         match auth::bootstrap_admin_auth(config) {
-            Ok(store) => self.with_auth(store, config.exclude_paths.clone()),
-            Err(e) => {
-                tracing::error!(error = %e, "admin auth bootstrap failed — running without auth");
-                self
+            Ok(store) => Ok(self.with_auth(store, config.exclude_paths.clone())),
+            Err(reason) => {
+                tracing::error!(
+                    error = %reason,
+                    code = %ErrorCode::AdminAuthBootstrapFailed,
+                    "admin auth bootstrap failed, refusing to serve admin API without auth"
+                );
+                Err(AppError::new(
+                    ErrorCode::AdminAuthBootstrapFailed,
+                    format!("admin auth bootstrap failed: {reason}"),
+                ))
             }
         }
     }
@@ -170,5 +185,66 @@ mod tests {
     fn test_admin_router_backward_compat() {
         let state = Arc::new(AppState::new(RinfraConfig::default()));
         let _router = admin_router("nonexistent", state);
+    }
+
+    fn auth_config(enabled: bool, token_file: &str) -> rinfra_core::config::AdminAuthConfig {
+        rinfra_core::config::AdminAuthConfig {
+            enabled,
+            token_file: token_file.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_with_auth_config_disabled_returns_ok_without_token_store() {
+        let builder = AdminBuilder::new("nonexistent")
+            .with_auth_config(&auth_config(false, "/definitely/not/writable/tokens.json"))
+            .expect("disabled auth must not fail the build");
+        assert!(
+            builder.token_store.is_none(),
+            "disabled auth must not bootstrap a token store"
+        );
+    }
+
+    #[test]
+    fn test_with_auth_config_unwritable_token_file_returns_bootstrap_failed() {
+        // A directory path standing in for the token file makes every write
+        // attempt fail on both Windows and unix-likes.
+        let dir = std::env::temp_dir().join(format!("adminauth_bootstrap_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = match AdminBuilder::new("nonexistent")
+            .with_auth_config(&auth_config(true, dir.to_str().unwrap()))
+        {
+            Ok(_) => panic!("unwritable token file must fail closed"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code, ErrorCode::AdminAuthBootstrapFailed);
+        assert_eq!(err.code.as_str(), "ADMIN_AUTH_BOOTSTRAP_FAILED");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn test_with_auth_config_failure_message_excludes_token_plaintext() {
+        // The fixture path must not itself contain a token prefix, otherwise the
+        // assertion below would match the path instead of a real leak.
+        let dir = std::env::temp_dir().join(format!("adminauth_secret_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = match AdminBuilder::new("nonexistent")
+            .with_auth_config(&auth_config(true, dir.to_str().unwrap()))
+        {
+            Ok(_) => panic!("unwritable token file must fail closed"),
+            Err(e) => e,
+        };
+        assert!(
+            !err.message.contains("rinfra_root_"),
+            "error message must never carry token plaintext: {}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("rinfra_admin_"),
+            "error message must never carry token plaintext: {}",
+            err.message
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -34,6 +34,11 @@ export interface RpcNodeInfo {
   id: string;
   endpoints: RpcEndpoint[];
   metadata: Record<string, string>;
+  /**
+   * Node lifecycle status reported by the main node. A missing or empty value
+   * is treated as Online so older main nodes stay compatible.
+   */
+  status?: string;
 }
 
 export interface ResolveOptions {
@@ -75,6 +80,22 @@ export interface NodeProvider {
   listNodes(): Promise<RpcNodeInfo[]>;
 }
 
+/** The only node status considered healthy for discovery. */
+export const NODE_STATUS_ONLINE = "Online";
+
+/**
+ * Reports whether a node status makes the node eligible for discovery.
+ *
+ * Only `Online` is healthy. Comparison is case-insensitive, and a missing or
+ * empty status is treated as `Online` for backward compatibility with main
+ * nodes that do not report the field yet.
+ */
+export function isNodeHealthy(status?: string): boolean {
+  const normalized = (status ?? "").trim();
+  if (normalized.length === 0) return true;
+  return normalized.toLowerCase() === NODE_STATUS_ONLINE.toLowerCase();
+}
+
 export class Resolver {
   constructor(private readonly provider: NodeProvider) {}
 
@@ -83,6 +104,7 @@ export class Resolver {
     const nodes = await this.provider.listNodes();
     const endpoints: RpcEndpoint[] = [];
     for (const node of nodes) {
+      if (!isNodeHealthy(node.status)) continue;
       if (options.service && node.metadata["service.name"] !== options.service) continue;
       if (options.serviceVersion && node.metadata["service.version"] !== options.serviceVersion) continue;
       if (options.zone && node.metadata["service.zone"] !== options.zone) continue;

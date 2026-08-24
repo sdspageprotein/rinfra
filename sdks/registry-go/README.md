@@ -46,9 +46,19 @@ func main() {
 
 Go SDK provides unified primitives:
 
-- `Resolver`: filter endpoints by protocol (`grpc` by default) and metadata (`service.name`, `service.version`, `service.zone`).
+- `Resolver`: filter endpoints by node status, protocol (`grpc` by default) and metadata (`service.name`, `service.version`, `service.zone`).
 - `RpcInvoker`: invoke unary RPC directly by endpoint or by service (resolve + invoke).
 - `RpcError`: normalized error type with `RpcErrorCode`.
+
+### Discovery Filtering
+
+`Resolver` applies three filters, in order:
+
+1. **Node status** — only `Online` nodes are candidates. `Offline` and `Draining` nodes are skipped so the SDK never dials a node that is shutting down or already gone. Comparison is case-insensitive, and a node whose `status` field is missing or empty is treated as `Online` (keeps compatibility with older main nodes that do not report the field).
+2. **Metadata** — `ResolveOptions.Service`, `ServiceVersion` and `Zone` are matched against the reserved metadata keys `service.name`, `service.version` and `service.zone`. Use exactly these keys when registering, since the Rust side and all four SDKs agree on them.
+3. **Protocol** — `ResolveOptions.Protocol` is matched against `Endpoint.Protocol`, case-insensitively, defaulting to `grpc`.
+
+When nothing matches, `List` and `Resolve` return an `RpcError` with code `not_found`.
 
 Example:
 

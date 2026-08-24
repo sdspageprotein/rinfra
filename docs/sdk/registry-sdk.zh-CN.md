@@ -59,6 +59,19 @@
 - `service.weight`
 - `service.tags`
 
+其中三个键被约定为「发现过滤键」，拼写必须与下表完全一致：
+
+| 键 | 对应过滤参数 |
+| --- | --- |
+| `service.name` | `ResolveOptions.service`（SDK）/ `DiscoveryFilter::service()`（Rust） |
+| `service.version` | `ResolveOptions.serviceVersion` / `DiscoveryFilter::with_version()` |
+| `service.zone` | `ResolveOptions.zone` / `DiscoveryFilter::with_zone()` |
+
+Rust 侧在 `rinfra_core::cluster` 中以 `METADATA_SERVICE_NAME`、
+`METADATA_SERVICE_VERSION`、`METADATA_SERVICE_ZONE` 三个常量导出这些键，保证 Rust
+调用方与四个 SDK 使用同一套键名。若注册时改用其他键（例如 `service_type`），该服务在
+所有调用方的带条件发现中都不可见。
+
 ## 部署场景示例
 
 ### 裸机
@@ -88,11 +101,37 @@
 四语言 SDK 对齐以下 RPC 抽象：
 
 - `Resolver`：从 registry 数据中解析可调用 endpoint。
+  - 节点状态过滤：仅 `Online` 节点参与候选
   - 默认协议过滤：`grpc`
   - 元数据过滤：`service.name`、`service.version`、`service.zone`
 - `RpcInvoker`：支持按 endpoint 调用 Unary，也支持按服务名（resolve + invoke）
 - `CallOptions`：统一超时、重试策略、调用元数据
 - `RpcError` / `RpcErrorCode`：统一错误模型
+
+### 节点状态过滤
+
+每个节点都带有生命周期状态：`Online`、`Draining`（正在关闭，仍在处理在途请求）、
+`Offline`（已断连，为便于排障保留一段时间）。四个 SDK 的 `Resolver` 采用完全一致的规则：
+
+- 仅 `Online` 节点进入候选集；`Draining` 与 `Offline` 节点一律跳过，避免向即将下线的
+  节点发起注定失败的调用。
+- 状态比较大小写不敏感，`Online` / `online` / `ONLINE` 均视为健康。
+- `status` 字段缺失、为 `null` 或为空字符串时按 `Online` 处理，保证新 SDK 连接尚未升级的
+  旧版 Main 时依然可用（向后兼容）。
+- 候选集为空时 `Resolver` 抛出 `not_found`（Java 为 `NOT_FOUND`）。滚动重启期间出现该错误
+  属于预期行为，应配合 `CallOptions.retry` 处理，而不是当作硬失败。
+
+各语言的状态字段：
+
+| SDK | 字段 |
+| --- | --- |
+| Go | `NodeInfo.Status string` |
+| Python | `NodeInfo.status: str`（默认 `"Online"`） |
+| TypeScript | `RpcNodeInfo.status?: string` |
+| Java | `NodeInfo.status()`（三参数构造器默认 `NodeInfo.STATUS_ONLINE`） |
+
+未过滤的完整节点列表仍可通过 `listNodes()` / `list_nodes()` 获取，它会返回所有状态的节点。
+监控面板与排障场景用它；路由决策请一律走 `Resolver`。
 
 ### TypeScript 仅 Node.js
 
@@ -115,3 +154,6 @@
 
 - 协议：4-byte big-endian length + JSON（externally tagged enum）
 - Rust 不拆独立 SDK，现有 runtime 实现是参考实现。
+- `NodeInfo.status` 在协议层是可选字段：新 SDK 连旧 Main（不返回 `status`）时所有节点按
+  `Online` 处理；旧 SDK 连新 Main 时会忽略这个多出来的字段。两种组合都能正常工作，区别在于
+  只有新 SDK 会跳过 `Draining` 与 `Offline` 节点。

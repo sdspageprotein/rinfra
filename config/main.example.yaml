@@ -64,6 +64,43 @@ plugins:
     main_address: "0.0.0.0:7946" # TCP address to listen on for worker connections
     cluster_token: "change-me-in-production"   # Shared secret (must match workers)
     ping_interval_secs: 10        # Expected heartbeat interval from workers
+    offline_ttl_secs: 60          # How long a disconnected node stays listed as Offline
+                                  # before it is evicted from the registry.
+                                  # Set to 0 to remove the node immediately on disconnect.
+                                  # Offline nodes are still visible via list_nodes()
+                                  # (and the admin panel) but are never returned by discover().
+    backend: "embedded"           # Discovery backend: embedded (default) | etcd
+                                  # embedded: this main node's in-memory registry is the source
+                                  # of truth, so it is also a single point of failure for
+                                  # discovery. etcd: every node registers itself in etcd under a
+                                  # lease; the main node becomes a stateless protocol gateway.
+                                  # Requires building with --features cluster-etcd.
+                                  # Mixed backends are not supported: switch the config on every
+                                  # node and roll-restart the cluster.
+
+    # ── etcd backend (only read when backend = "etcd") ────────────────────
+    # In etcd mode the semantics of two fields above change:
+    #   main_address     — still the gateway's bind address, used only by the language SDKs;
+    #                      Rust workers no longer connect to it.
+    #   offline_ttl_secs — ignored. Node liveness is the etcd lease, so etcd.lease_ttl_secs
+    #                      decides how long a vanished node stays visible. Setting
+    #                      offline_ttl_secs here only produces a startup warning.
+    # etcd:
+    #   endpoints:                  # Required, must not be empty; startup fails if unreachable
+    #     - "http://127.0.0.1:2379"
+    #   namespace: "/rinfra"        # Key prefix; isolates clusters sharing one etcd
+    #   lease_ttl_secs: 15          # Liveness TTL. A killed node disappears within this long.
+    #                               # Keep-alive runs every lease_ttl_secs/3 (min 1s), so one
+    #                               # lost round trip cannot expire the lease.
+    #   connect_timeout_secs: 5     # Per-connection timeout
+    #   username: ""                # etcd RBAC user; leave empty when auth is disabled
+    #   password: ""                # Never returned by the admin API
+    #   tls:
+    #     enabled: false
+    #     ca_cert_path: ""
+    #     client_cert_path: ""      # Client cert + key together enable mTLS
+    #     client_key_path: ""
+    #     domain_name: ""           # Overrides the verified hostname when connecting by IP
 
   cache:
     memory:
@@ -80,6 +117,14 @@ plugins:
       url: "postgres://localhost:5432/rinfra"
       max_connections: 10
       idle_timeout_secs: 300
+
+  ratelimit:
+    memory:
+      enabled: false
+      requests_per_second: 100
+      burst_size: 200
+      max_keys: 100000
+      idle_ttl_secs: 300
 
   mq:
     backend: "memory"

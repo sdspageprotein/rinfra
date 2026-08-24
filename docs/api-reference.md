@@ -27,10 +27,11 @@ This document lists all public traits, structs, and key functions in `rinfra-cor
 17. [Script engine](#script-engine)
 18. [Codecs](#codecs)
 19. [Cluster](#cluster)
-20. [Hot config reload](#hot-config-reload)
-21. [Health checks](#health-checks)
-22. [Error handling](#error-handling)
-23. [API responses](#api-responses)
+20. [Admin REST endpoints](#admin-rest-endpoints)
+21. [Hot config reload](#hot-config-reload)
+22. [Health checks](#health-checks)
+23. [Error handling](#error-handling)
+24. [API responses](#api-responses)
 
 ---
 
@@ -103,7 +104,9 @@ pub struct AppState {
 | `script_engine()` | `Option<&Arc<dyn ScriptEngine>>` | script.* |
 | `script_engines()` | `Option<&ScriptEngineRegistry>` | script.* |
 | `codecs()` | `Option<&CodecRegistry>` | codec.* |
-| `node_registry()` | `Option<&Arc<dyn NodeRegistry>>` | cluster |
+| `node_registry()` | `Option<&Arc<dyn NodeRegistry>>` | cluster (main **and** worker) |
+| `node_status_writer()` | `Option<&Arc<dyn NodeStatusWriter>>` | cluster (main only under `embedded`; every node under `etcd`) |
+| `cluster_backend()` | `Option<&Arc<dyn ClusterBackendReporter>>` | cluster (`etcd` backend only; absence means `embedded`) |
 | `health_checkers()` | `Option<&HealthCheckerRegistry>` | automatic |
 | `uptime_secs()` | `u64` | — |
 
@@ -561,14 +564,199 @@ pub trait Codec: Send + Sync + 'static {
 
 ### `NodeRegistry` trait
 
+Available through `state.node_registry()` on both main and worker nodes, so
+business code queries nodes the same way regardless of role.
+
 ```rust
 #[async_trait]
 pub trait NodeRegistry: Send + Sync + 'static {
-    async fn list_nodes(&self) -> Vec<NodeInfo>;
-    async fn get_node(&self, id: &str) -> Option<NodeInfo>;
-    async fn send_to(&self, node_id: &str, msg: ClusterMessage) -> Result<(), AppError>;
-    async fn broadcast(&self, msg: ClusterMessage) -> Result<(), AppError>;
+    async fn get_node(&self, node_id: &str) -> Result<Option<NodeInfo>, AppError>;
+
+    /// Every node, including `Offline` and `Draining`. Backs observability
+    /// surfaces such as the admin node list.
+    async fn list_nodes(&self) -> Result<Vec<NodeInfo>, AppError>;
+
+    /// `Online` nodes matching `filter`. Use this for routing and load
+    /// balancing; an empty result is not an error.
+    async fn discover(&self, filter: &DiscoveryFilter) -> Result<Vec<NodeInfo>, AppError>;
+
+    /// Flattened endpoints of all nodes matching `filter`.
+    async fn discover_endpoints(&self, filter: &DiscoveryFilter) -> Result<Vec<Endpoint>, AppError>;
 }
+```
+
+`discover()` and `discover_endpoints()` have default implementations built on
+`list_nodes()`, so existing implementors keep compiling.
+
+### `DiscoveryFilter`
+
+Filter fields left as `None` are ignored. Service identity is matched against the
+canonical metadata keys, exposed as constants so the spelling cannot drift from
+the language SDKs.
+
+```rust
+// Online nodes advertising service.name = "web" with an HTTP endpoint
+let filter = DiscoveryFilter::service("web").with_protocol("http");
+let nodes = state.node_registry().unwrap().discover(&filter).await?;
+
+// canonical metadata keys
+METADATA_SERVICE_NAME    // "service.name"
+METADATA_SERVICE_VERSION // "service.version"
+METADATA_SERVICE_ZONE    // "service.zone"
+```
+
+### `NodeStatusWriter` trait
+
+Present on the node owning the authoritative registry: the main node under the
+`embedded` backend, and every node under the `etcd` backend.
+
+```rust
+#[async_trait]
+pub trait NodeStatusWriter: Send + Sync + 'static {
+    /// Returns `CLUSTER_NODE_NOT_FOUND` when the node is absent.
+    async fn set_node_status(&self, node_id: &str, status: NodeStatus) -> Result<(), AppError>;
+}
+```
+
+### `ServiceRegistrar` trait
+
+The write side of discovery, implemented by whichever backend owns registration.
+Application code rarely calls it — the runtime registers the local node on
+startup — but the cluster TCP gateway routes SDK `Register` frames through it, so
+both backends share one code path.
+
+```rust
+#[async_trait]
+pub trait ServiceRegistrar: NodeStatusWriter {
+    /// Registers or overwrites a node, returning a handle whose
+    /// `liveness_token` is the etcd lease id (`0` for the embedded backend).
+    async fn register(&self, node: &NodeInfo) -> Result<RegistrationHandle, AppError>;
+
+    /// Refreshes liveness: lease keep-alive under etcd, `last_seen_unix_ms`
+    /// under the embedded backend.
+    async fn keep_alive(&self, handle: &RegistrationHandle) -> Result<(), AppError>;
+
+    /// Removes the node. Absent nodes are not an error.
+    async fn deregister(&self, node_id: &str) -> Result<(), AppError>;
+}
+```
+
+### Cluster admin endpoints
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/api/admin/cluster/nodes` | All nodes including `Offline` / `Draining`, each with `last_seen_unix_ms`; plus `mode` and `backend` |
+| GET | `/api/admin/cluster/backend` | Which discovery backend this process assembled, and whether its data is trustworthy |
+| POST | `/api/admin/cluster/nodes/{node_id}/status` | Manually set a node's status; body `{ "status": "Online" \| "Offline" \| "Draining" }` |
+
+```bash
+curl -s http://127.0.0.1:8080/api/admin/cluster/nodes | jq
+
+curl -s http://127.0.0.1:8080/api/admin/cluster/backend | jq
+
+# pull a node out of rotation without restarting it
+curl -s -X POST http://127.0.0.1:8080/api/admin/cluster/nodes/w1/status \
+  -H 'Content-Type: application/json' \
+  -d '{"status":"Draining"}' | jq
+```
+
+`/cluster/nodes` reports `backend` alongside the existing `mode` and `nodes`
+fields, taken from what the process actually assembled rather than echoed from
+config:
+
+```json
+{
+  "code": "OK",
+  "data": {
+    "mode": "cluster",
+    "backend": "etcd",
+    "nodes": [ { "id": "w1", "role": "Worker", "status": "Online", "last_seen_unix_ms": 1755000000000, "endpoints": [], "metadata": {} } ]
+  },
+  "message": "ok"
+}
+```
+
+`/cluster/backend` answers the question "is my discovery data trustworthy"
+without depending on the node list being intact. The etcd-specific fields are
+omitted entirely under the embedded backend, which has no endpoints, namespace or
+lease to report:
+
+```json
+{ "code": "OK", "data": { "backend": "embedded", "healthy": true, "stale": false }, "message": "ok" }
+```
+
+```json
+{
+  "code": "OK",
+  "data": {
+    "backend": "etcd",
+    "healthy": false,
+    "stale": true,
+    "endpoints": ["http://127.0.0.1:2379"],
+    "namespace": "/rinfra",
+    "lease_ttl_secs": 15,
+    "last_sync_unix_ms": 1755000000000
+  },
+  "message": "ok"
+}
+```
+
+`stale` means the local mirror may be outdated because etcd is unreachable;
+reads keep serving the last known node list instead of failing, so `stale` is how
+a caller learns to distrust them. `healthy` is the inverse of `stale` rather than
+a fresh probe, since the watch connection is already the most sensitive detector
+of a broken link this process has. Credentials have no field in this response and
+therefore cannot appear in it.
+
+Status values are matched case-insensitively. Errors: `CLUSTER_NODE_NOT_FOUND`
+(404, unknown node or no registry in this process), `CLUSTER_NODE_STATUS_INVALID`
+(400, value outside `Online` / `Offline` / `Draining`).
+
+Cluster error codes added by the etcd backend: `CLUSTER_ETCD_UNREACHABLE` (503),
+`CLUSTER_ETCD_LEASE_EXPIRED` (503), `CLUSTER_ETCD_KEY_CORRUPT` (500),
+`CLUSTER_BACKEND_UNSUPPORTED` (500, unknown `backend` value or `etcd` requested
+from a binary built without `--features cluster-etcd`).
+
+---
+
+## Admin REST endpoints
+
+Every admin route is mounted under `/api/admin`. With
+`plugins.admin.auth.enabled: true`, each route except those listed in
+`plugins.admin.auth.exclude_paths` requires a token, passed either as
+`Authorization: Bearer <token>` or `X-Admin-Token: <token>`. A request without a
+token gets `401` / `ADMIN_TOKEN_MISSING`; an unknown or expired token gets
+`401` / `ADMIN_TOKEN_INVALID`. Exclusion matches a path exactly or on a `/`
+segment boundary, so excluding `/api/admin/health` does not expose
+`/api/admin/healthz-dump`.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/api/admin/info` | Package name, version, rustc version, OS, arch |
+| GET | `/api/admin/health` | `status`, `uptime_secs`, and which of cache / store / message bus / rate limiter are wired up |
+| GET | `/api/admin/config` | Config summary: app name and version, listener list, cluster mode and role, per-plugin enabled flags |
+| GET | `/api/admin/plugins` | Every known plugin with its category and enabled flag |
+| GET | `/api/admin/extensions` | Admin menu entries contributed by extensions |
+| GET | `/api/admin/metrics` | Prometheus metrics parsed into JSON entries; empty when the metrics plugin is off |
+| GET | `/api/admin/cache/{key}` | One cache entry as UTF-8, or `<binary N bytes>` for non-text values |
+| POST | `/api/admin/cache/flush` | Request a cache flush |
+| GET | `/api/admin/cluster/nodes` | Node list — see [Cluster](#cluster) |
+| GET | `/api/admin/cluster/backend` | Assembled discovery backend — see [Cluster](#cluster) |
+| POST | `/api/admin/cluster/nodes/{node_id}/status` | Set a node status — see [Cluster](#cluster) |
+| GET | `/api/admin/tokens` | List admin tokens (metadata only, never the token itself) |
+| POST | `/api/admin/tokens` | Create a token; the plaintext is returned exactly once |
+| DELETE | `/api/admin/tokens/{id}` | Revoke a token |
+| POST | `/api/admin/tokens/root/rotate` | Rotate the root token |
+
+The `/tokens*` routes are mounted only when admin auth is enabled, and all four
+require a `Root` token; an `Admin` token gets `403` / `FORBIDDEN`.
+
+```bash
+# with auth enabled
+curl -s -H 'X-Admin-Token: <token>' http://127.0.0.1:8080/api/admin/info | jq
+
+# without a token: 401 ADMIN_TOKEN_MISSING
+curl -s http://127.0.0.1:8080/api/admin/info | jq
 ```
 
 ---

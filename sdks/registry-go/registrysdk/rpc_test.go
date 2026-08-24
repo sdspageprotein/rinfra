@@ -78,6 +78,79 @@ func TestResolverReturnsNotFound(t *testing.T) {
 	}
 }
 
+func TestResolverListSkipsOfflineNodes(t *testing.T) {
+	resolver := NewResolver(fakeProvider{
+		nodes: []NodeInfo{
+			{
+				ID:        "online-1",
+				Endpoints: []Endpoint{{Protocol: "grpc", Address: "10.0.0.1:9090"}},
+				Metadata:  map[string]string{"service.name": "order"},
+				Status:    "Online",
+			},
+			{
+				ID:        "offline-1",
+				Endpoints: []Endpoint{{Protocol: "grpc", Address: "10.0.0.2:9090"}},
+				Metadata:  map[string]string{"service.name": "order"},
+				Status:    "Offline",
+			},
+			{
+				ID:        "draining-1",
+				Endpoints: []Endpoint{{Protocol: "grpc", Address: "10.0.0.3:9090"}},
+				Metadata:  map[string]string{"service.name": "order"},
+				Status:    "Draining",
+			},
+		},
+	})
+	eps, err := resolver.List(context.Background(), ResolveOptions{Service: "order", Protocol: "grpc"})
+	if err != nil {
+		t.Fatalf("resolve failed: %v", err)
+	}
+	if len(eps) != 1 || eps[0].Address != "10.0.0.1:9090" {
+		t.Fatalf("expected only the online endpoint, got %+v", eps)
+	}
+}
+
+func TestResolverListTreatsMissingStatusAsOnline(t *testing.T) {
+	resolver := NewResolver(fakeProvider{
+		nodes: []NodeInfo{
+			{
+				ID:        "legacy-1",
+				Endpoints: []Endpoint{{Protocol: "grpc", Address: "10.0.0.1:9090"}},
+				Metadata:  map[string]string{"service.name": "order"},
+			},
+		},
+	})
+	eps, err := resolver.List(context.Background(), ResolveOptions{Service: "order", Protocol: "grpc"})
+	if err != nil {
+		t.Fatalf("resolve failed: %v", err)
+	}
+	if len(eps) != 1 {
+		t.Fatalf("expected legacy node without status to be kept, got %+v", eps)
+	}
+}
+
+func TestResolverListStatusCaseInsensitive(t *testing.T) {
+	for _, status := range []string{"online", "ONLINE", "OnLiNe"} {
+		resolver := NewResolver(fakeProvider{
+			nodes: []NodeInfo{
+				{
+					ID:        "n1",
+					Endpoints: []Endpoint{{Protocol: "grpc", Address: "10.0.0.1:9090"}},
+					Metadata:  map[string]string{"service.name": "order"},
+					Status:    status,
+				},
+			},
+		})
+		eps, err := resolver.List(context.Background(), ResolveOptions{Service: "order", Protocol: "grpc"})
+		if err != nil {
+			t.Fatalf("resolve failed for status %q: %v", status, err)
+		}
+		if len(eps) != 1 {
+			t.Fatalf("expected status %q to be healthy, got %+v", status, eps)
+		}
+	}
+}
+
 func TestRpcInvokerRetryOnUnavailable(t *testing.T) {
 	resolver := NewResolver(fakeProvider{
 		nodes: []NodeInfo{

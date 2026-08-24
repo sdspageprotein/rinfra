@@ -137,6 +137,14 @@ plugins:
     # main_address: ""            # TCP address of the main node (workers connect here)
     # cluster_token: ""           # Shared secret for cluster authentication
     # ping_interval_secs: 10      # Heartbeat interval in seconds
+    # offline_ttl_secs: 60        # Main only: seconds a disconnected node stays listed as
+                                  # Offline before eviction; 0 evicts immediately
+    # drain_wait_secs: 10         # Worker only: seconds to stay Draining before deregistering
+                                  # on shutdown; 0 skips draining
+    # backend: "embedded"         # Discovery backend: embedded (default) | etcd
+                                  # Only meaningful when mode=cluster. etcd requires building
+                                  # with --features cluster-etcd; see config/main.example.yaml
+                                  # and config/worker.example.yaml for the etcd.* block.
 
   # ─────────────────────────────────────────────────────────────────────────
   # Database Store                [feature: postgres / mysql / sqlite]
@@ -196,6 +204,8 @@ plugins:
       enabled: false              # Enable in-memory rate limiter
       requests_per_second: 100    # Token refill rate per second
       burst_size: 200             # Max burst tokens
+      max_keys: 100000            # Max distinct token buckets kept in memory
+      idle_ttl_secs: 300          # Reclaim buckets untouched for this many seconds
 
     redis:                                                 # [feature: redis]
       enabled: false              # Enable Redis-backed distributed rate limiter

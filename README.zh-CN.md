@@ -151,6 +151,7 @@ docker compose --profile cluster up -d
 | `nats` | NATS JetStream MQ |
 | `redis-mq` | Redis Streams MQ |
 | `telemetry` | OpenTelemetry Tracing |
+| `cluster-etcd` | etcd 服务发现后端（`plugins.cluster.backend: etcd`） |
 
 ```toml
 [dependencies]

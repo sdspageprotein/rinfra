@@ -1,5 +1,6 @@
 from .client import RegistryClient, RegistryClientConfig, Registration, Endpoint, ConnectionState
 from .rpc import (
+    NODE_STATUS_ONLINE,
     CallOptions,
     NodeInfo,
     RegistryNodeProvider,
@@ -9,6 +10,7 @@ from .rpc import (
     RpcError,
     RpcErrorCode,
     RpcInvoker,
+    is_node_healthy,
 )
 
 __all__ = [
@@ -18,6 +20,8 @@ __all__ = [
     "Endpoint",
     "ConnectionState",
     "NodeInfo",
+    "NODE_STATUS_ONLINE",
+    "is_node_healthy",
     "ResolveOptions",
     "CallOptions",
     "RetryPolicy",

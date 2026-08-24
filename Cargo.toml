@@ -7,6 +7,13 @@ members = [
     "rinfra-admin/backend",
     "rinfra-examples",
 ]
+# `rinfra-live` is not open-sourced yet (see .gitignore) and therefore is absent
+# from fresh clones. Listing it as a member would break `cargo build` everywhere
+# the directory does not exist, so it is excluded here and carries its own
+# `[workspace]` table instead. Verify it with `cargo test` inside rinfra-live/.
+exclude = [
+    "rinfra-live",
+]
 
 [workspace.package]
 edition = "2024"

@@ -40,6 +40,9 @@ func (r *Resolver) List(ctx context.Context, opts ResolveOptions) ([]Endpoint, e
 	}
 	var candidates []Endpoint
 	for _, node := range nodes {
+		if !isNodeHealthy(node.Status) {
+			continue
+		}
 		if !matchMetadata(node.Metadata, opts) {
 			continue
 		}
@@ -198,6 +201,17 @@ func (p *RegistryNodeProvider) ListNodes(ctx context.Context) ([]NodeInfo, error
 		nodes = append(nodes, node)
 	}
 	return nodes, nil
+}
+
+// isNodeHealthy reports whether a node status makes the node eligible for
+// discovery. Only Online is healthy; an empty status keeps backward
+// compatibility with Main versions that do not report the field yet.
+func isNodeHealthy(status string) bool {
+	trimmed := strings.TrimSpace(status)
+	if trimmed == "" {
+		return true
+	}
+	return strings.EqualFold(trimmed, NodeStatusOnline)
 }
 
 func matchMetadata(metadata map[string]string, opts ResolveOptions) bool {

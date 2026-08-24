@@ -100,6 +100,14 @@ fn default_rate_limit_burst() -> u64 {
     200
 }
 
+fn default_rate_limit_max_keys() -> usize {
+    100_000
+}
+
+fn default_rate_limit_idle_ttl_secs() -> u64 {
+    300
+}
+
 fn default_ratelimit_window_secs() -> u64 {
     1
 }
@@ -398,6 +406,86 @@ fn default_ping_interval_secs() -> u64 {
     10
 }
 
+fn default_offline_ttl_secs() -> u64 {
+    60
+}
+
+fn default_drain_wait_secs() -> u64 {
+    10
+}
+
+fn default_cluster_backend() -> String {
+    "embedded".to_string()
+}
+
+fn default_etcd_namespace() -> String {
+    "/rinfra".to_string()
+}
+
+fn default_etcd_lease_ttl_secs() -> i64 {
+    15
+}
+
+fn default_etcd_connect_timeout_secs() -> u64 {
+    5
+}
+
+/// TLS options for the etcd client connection.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EtcdTlsConfig {
+    #[serde(default = "default_false")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub ca_cert_path: String,
+    #[serde(default)]
+    pub client_cert_path: String,
+    #[serde(default)]
+    pub client_key_path: String,
+    /// Overrides the domain name verified against the server certificate, for
+    /// deployments that connect by IP.
+    #[serde(default)]
+    pub domain_name: String,
+}
+
+/// Connection and lease settings for the `etcd` cluster backend.
+///
+/// Only read when `plugins.cluster.backend` is `etcd`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EtcdClusterConfig {
+    #[serde(default)]
+    pub endpoints: Vec<String>,
+    /// Key prefix isolating one cluster from others sharing the same etcd.
+    #[serde(default = "default_etcd_namespace")]
+    pub namespace: String,
+    /// Lease TTL in seconds. This, not `offline_ttl_secs`, decides how long a
+    /// vanished node stays visible in the etcd backend. Keep-alive runs at a
+    /// third of this interval so one lost round trip cannot expire the lease.
+    #[serde(default = "default_etcd_lease_ttl_secs")]
+    pub lease_ttl_secs: i64,
+    #[serde(default = "default_etcd_connect_timeout_secs")]
+    pub connect_timeout_secs: u64,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub tls: EtcdTlsConfig,
+}
+
+impl Default for EtcdClusterConfig {
+    fn default() -> Self {
+        Self {
+            endpoints: Vec::new(),
+            namespace: default_etcd_namespace(),
+            lease_ttl_secs: default_etcd_lease_ttl_secs(),
+            connect_timeout_secs: default_etcd_connect_timeout_secs(),
+            username: String::new(),
+            password: String::new(),
+            tls: EtcdTlsConfig::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClusterPluginConfigs {
     #[serde(default = "default_cluster_mode")]
@@ -412,6 +500,24 @@ pub struct ClusterPluginConfigs {
     pub cluster_token: String,
     #[serde(default = "default_ping_interval_secs")]
     pub ping_interval_secs: u64,
+    /// Seconds an `Offline` node is retained before the reaper evicts it.
+    /// 0 means remove the entry immediately on disconnect.
+    #[serde(default = "default_offline_ttl_secs")]
+    pub offline_ttl_secs: u64,
+    /// Seconds to wait between announcing `Draining` and sending `Deregister`,
+    /// letting in-flight requests drain. 0 skips draining entirely.
+    #[serde(default = "default_drain_wait_secs")]
+    pub drain_wait_secs: u64,
+    /// Discovery backend: `embedded` (default) or `etcd`.
+    ///
+    /// Kept as a `String` rather than deserialised straight into
+    /// [`ClusterBackend`](crate::cluster::ClusterBackend) so an invalid value
+    /// surfaces as `CLUSTER_BACKEND_UNSUPPORTED` with the accepted values, not
+    /// as a serde "unknown variant" message carrying no error code.
+    #[serde(default = "default_cluster_backend")]
+    pub backend: String,
+    #[serde(default)]
+    pub etcd: EtcdClusterConfig,
 }
 
 impl Default for ClusterPluginConfigs {
@@ -423,6 +529,10 @@ impl Default for ClusterPluginConfigs {
             main_address: String::new(),
             cluster_token: String::new(),
             ping_interval_secs: default_ping_interval_secs(),
+            offline_ttl_secs: default_offline_ttl_secs(),
+            drain_wait_secs: default_drain_wait_secs(),
+            backend: default_cluster_backend(),
+            etcd: EtcdClusterConfig::default(),
         }
     }
 }
@@ -438,6 +548,12 @@ impl ClusterPluginConfigs {
 
     pub fn is_worker(&self) -> bool {
         self.role == "worker"
+    }
+
+    /// Parses [`Self::backend`], returning `CLUSTER_BACKEND_UNSUPPORTED` for
+    /// unknown values.
+    pub fn cluster_backend(&self) -> Result<crate::cluster::ClusterBackend, crate::error::AppError> {
+        crate::cluster::ClusterBackend::parse(&self.backend)
     }
 }
 
@@ -533,6 +649,15 @@ pub struct MemoryRateLimitConfig {
     pub requests_per_second: u64,
     #[serde(default = "default_rate_limit_burst")]
     pub burst_size: u64,
+    /// Upper bound on the number of token buckets kept in memory. Without it
+    /// a per-IP key strategy turns the bucket table into a memory exhaustion
+    /// surface, since every distinct source address allocates one entry.
+    #[serde(default = "default_rate_limit_max_keys")]
+    pub max_keys: usize,
+    /// How long a bucket may stay untouched before it becomes eligible for
+    /// reclamation.
+    #[serde(default = "default_rate_limit_idle_ttl_secs")]
+    pub idle_ttl_secs: u64,
 }
 
 impl Default for MemoryRateLimitConfig {
@@ -541,6 +666,8 @@ impl Default for MemoryRateLimitConfig {
             enabled: default_false(),
             requests_per_second: default_rate_limit_rps(),
             burst_size: default_rate_limit_burst(),
+            max_keys: default_rate_limit_max_keys(),
+            idle_ttl_secs: default_rate_limit_idle_ttl_secs(),
         }
     }
 }
@@ -1635,5 +1762,81 @@ mod tests {
         let biz: BizConfig = serde_json::from_value(config.business).unwrap();
         assert_eq!(biz.payment_gateway, "https://pay.example.com");
         assert_eq!(biz.max_retry, 5);
+    }
+
+    #[test]
+    fn test_cluster_plugin_configs_default_backend_is_embedded() {
+        let cfg = ClusterPluginConfigs::default();
+        assert_eq!(cfg.backend, "embedded");
+        assert_eq!(
+            cfg.cluster_backend().unwrap(),
+            crate::cluster::ClusterBackend::Embedded
+        );
+    }
+
+    #[test]
+    fn test_cluster_plugin_configs_deserialize_legacy_config_without_backend_succeeds() {
+        // Shape of a config file written before the etcd backend existed: no
+        // `backend`, no `etcd`. It must load unchanged and stay on embedded.
+        let json = r#"{
+            "mode": "cluster",
+            "role": "worker",
+            "main_address": "127.0.0.1:9000",
+            "cluster_token": "t",
+            "offline_ttl_secs": 60
+        }"#;
+        let cfg: ClusterPluginConfigs = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg.backend, "embedded");
+        assert_eq!(cfg.main_address, "127.0.0.1:9000");
+        assert!(cfg.etcd.endpoints.is_empty());
+        assert_eq!(cfg.etcd.namespace, "/rinfra");
+    }
+
+    #[test]
+    fn test_cluster_plugin_configs_deserialize_etcd_backend_reads_nested_config() {
+        let json = r#"{
+            "mode": "cluster",
+            "role": "worker",
+            "backend": "etcd",
+            "etcd": {
+                "endpoints": ["http://127.0.0.1:2379", "http://127.0.0.1:2380"],
+                "namespace": "/rinfra/prod",
+                "lease_ttl_secs": 30
+            }
+        }"#;
+        let cfg: ClusterPluginConfigs = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            cfg.cluster_backend().unwrap(),
+            crate::cluster::ClusterBackend::Etcd
+        );
+        assert_eq!(cfg.etcd.endpoints.len(), 2);
+        assert_eq!(cfg.etcd.namespace, "/rinfra/prod");
+        assert_eq!(cfg.etcd.lease_ttl_secs, 30);
+        // Unspecified nested fields still take their defaults.
+        assert_eq!(cfg.etcd.connect_timeout_secs, 5);
+        assert!(!cfg.etcd.tls.enabled);
+    }
+
+    #[test]
+    fn test_cluster_plugin_configs_unknown_backend_returns_unsupported() {
+        let cfg = ClusterPluginConfigs {
+            backend: "consul".to_string(),
+            ..Default::default()
+        };
+        let err = cfg.cluster_backend().unwrap_err();
+        assert_eq!(err.code, crate::error::ErrorCode::ClusterBackendUnsupported);
+        assert!(err.message.contains("consul"));
+    }
+
+    #[test]
+    fn test_etcd_cluster_config_default_namespace_and_ttl() {
+        let cfg = EtcdClusterConfig::default();
+        assert!(cfg.endpoints.is_empty());
+        assert_eq!(cfg.namespace, "/rinfra");
+        assert_eq!(cfg.lease_ttl_secs, 15);
+        assert_eq!(cfg.connect_timeout_secs, 5);
+        assert!(cfg.username.is_empty());
+        assert!(cfg.password.is_empty());
+        assert!(!cfg.tls.enabled);
     }
 }

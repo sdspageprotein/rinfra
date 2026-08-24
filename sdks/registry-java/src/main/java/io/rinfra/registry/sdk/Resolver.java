@@ -17,6 +17,9 @@ public final class Resolver {
         List<NodeInfo> nodes = provider.listNodes();
         List<Endpoint> candidates = new ArrayList<>();
         for (NodeInfo node : nodes) {
+            if (!node.isHealthy()) {
+                continue;
+            }
             if (!metadataMatch(node, options)) {
                 continue;
             }

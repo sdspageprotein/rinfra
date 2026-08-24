@@ -1,11 +1,14 @@
+use rinfra_core::cluster::METADATA_SERVICE_NAME;
 use rinfra_plugins::RunOptions;
 
 #[tokio::main]
 async fn main() {
     rinfra_plugins::run(
         RunOptions::new()
-            .http_router("main", |state| rinfra_examples::web::web_router(state))
-            .metadata(vec![("service_type", "web")]),
+            .http_router("main", rinfra_examples::web::web_router)
+            // Advertised under the canonical key the gateway and all language
+            // SDKs filter on.
+            .metadata(vec![(METADATA_SERVICE_NAME, "web")]),
     )
     .await;
 }

@@ -59,6 +59,21 @@ Optional keys:
 - `service.weight`
 - `service.tags`
 
+Three of these keys are reserved as discovery filter keys and must be spelled
+exactly as shown:
+
+| Key | Filtered by |
+| --- | --- |
+| `service.name` | `ResolveOptions.service` (SDKs) / `DiscoveryFilter::service()` (Rust) |
+| `service.version` | `ResolveOptions.serviceVersion` / `DiscoveryFilter::with_version()` |
+| `service.zone` | `ResolveOptions.zone` / `DiscoveryFilter::with_zone()` |
+
+The Rust side exports them as `METADATA_SERVICE_NAME`,
+`METADATA_SERVICE_VERSION` and `METADATA_SERVICE_ZONE` in
+`rinfra_core::cluster`, so Rust callers and the four SDKs resolve against the
+same keys. Registering a service under a different key (for example
+`service_type`) makes it invisible to every consumer's filtered discovery.
+
 ## Deployment Examples
 
 ### Bare Metal
@@ -88,11 +103,41 @@ Optional keys:
 All four SDKs expose aligned RPC concepts:
 
 - `Resolver`: resolve callable endpoints from registry data.
+  - node status filter: only `Online` nodes are candidates
   - default protocol filter: `grpc`
   - metadata filters: `service.name`, `service.version`, `service.zone`
 - `RpcInvoker`: unary RPC by endpoint or by service (resolve + invoke)
 - `CallOptions`: timeout, retry policy, metadata headers
 - `RpcError` / `RpcErrorCode`: normalized error model
+
+### Node Status Filtering
+
+Every node carries a lifecycle status: `Online`, `Draining` (shutting down, still
+serving in-flight requests) or `Offline` (disconnected, retained for a while for
+troubleshooting). `Resolver` in all four SDKs applies the same rules:
+
+- Only `Online` nodes become candidates. `Draining` and `Offline` nodes are
+  skipped so the SDK never dials a node that is going away.
+- Comparison is case-insensitive: `Online`, `online` and `ONLINE` are all
+  treated as healthy.
+- A missing, `null` or empty `status` field is treated as `Online`. This keeps a
+  new SDK working against an older main node that does not report the field.
+- When no candidate remains, `Resolver` fails with `not_found` (`NOT_FOUND` in
+  Java). This is expected during a rolling restart; combine it with
+  `CallOptions.retry` rather than treating it as a hard failure.
+
+The status field name per language:
+
+| SDK | Field |
+| --- | --- |
+| Go | `NodeInfo.Status string` |
+| Python | `NodeInfo.status: str` (defaults to `"Online"`) |
+| TypeScript | `RpcNodeInfo.status?: string` |
+| Java | `NodeInfo.status()` (three-argument constructor defaults to `NodeInfo.STATUS_ONLINE`) |
+
+The unfiltered node list is still available through `listNodes()` /
+`list_nodes()`, which returns every node regardless of status. Use it for
+dashboards and diagnostics; use `Resolver` for routing decisions.
 
 ### Node.js Only (TypeScript)
 
@@ -115,3 +160,7 @@ All four SDKs expose aligned RPC concepts:
 
 - Protocol: 4-byte big-endian length prefix + JSON (`ClusterMessage`)
 - Rust SDK is not split; the built-in runtime implementation is the reference implementation
+- `NodeInfo.status` is optional on the wire: a new SDK against an old main node
+  (no `status` field) treats every node as `Online`, and an old SDK against a new
+  main node simply ignores the extra field. Both combinations keep working, but
+  only the new SDK skips `Draining` and `Offline` nodes.

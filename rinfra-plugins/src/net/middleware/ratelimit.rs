@@ -190,4 +190,46 @@ mod tests {
             .unwrap();
         assert_eq!(extract_key("header:x-api-key", &req), "unknown");
     }
+
+    fn request_from(addr: &str) -> Request {
+        let mut req = HttpRequest::builder()
+            .uri("/test")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(axum::extract::ConnectInfo(
+            addr.parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        req
+    }
+
+    #[test]
+    fn test_extract_key_ip_with_connect_info_returns_client_ip() {
+        let req = request_from("203.0.113.7:54321");
+        assert_eq!(extract_key("ip", &req), "203.0.113.7");
+    }
+
+    #[test]
+    fn test_extract_key_ip_without_connect_info_returns_unknown() {
+        let req = HttpRequest::builder()
+            .uri("/test")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(extract_key("ip", &req), "unknown");
+    }
+
+    #[test]
+    fn test_extract_key_ip_distinct_peers_return_distinct_keys() {
+        let first = request_from("203.0.113.7:1111");
+        let second = request_from("198.51.100.4:2222");
+        assert_ne!(extract_key("ip", &first), extract_key("ip", &second));
+    }
+
+    #[test]
+    fn test_extract_key_ip_same_peer_different_port_returns_same_key() {
+        // Buckets are keyed by address only: a client must not gain extra quota
+        // by opening connections from new source ports.
+        let first = request_from("203.0.113.7:1111");
+        let second = request_from("203.0.113.7:2222");
+        assert_eq!(extract_key("ip", &first), extract_key("ip", &second));
+    }
 }

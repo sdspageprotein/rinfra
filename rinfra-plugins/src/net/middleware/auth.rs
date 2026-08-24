@@ -29,7 +29,7 @@ pub async fn auth_middleware(
 ) -> Response {
     let path = req.uri().path().to_string();
 
-    if state.exclude_paths.iter().any(|p| path.starts_with(p)) {
+    if path_excluded(&path, &state.exclude_paths) {
         return next.run(req).await;
     }
 
@@ -64,6 +64,32 @@ pub async fn auth_middleware(
             make_error_response(code, &format!("token validation failed: {e}"))
         }
     }
+}
+
+/// Decides whether a request path is exempt from authentication.
+///
+/// A plain `starts_with` check leaks access: with `/health` excluded it also
+/// exempts `/healthz-internal`, and any route whose name merely begins with an
+/// excluded string. Matching is therefore either exact or on a `/` segment
+/// boundary.
+fn path_excluded(path: &str, excludes: &[String]) -> bool {
+    excludes.iter().any(|raw| {
+        let exclude = raw.trim();
+        if exclude.is_empty() {
+            return false;
+        }
+        // Trailing slashes are cosmetic: `/public/` and `/public` describe the
+        // same subtree.
+        let exclude = exclude.trim_end_matches('/');
+        if exclude.is_empty() {
+            // The entry was just "/": that means the root path, not every path.
+            return path == "/";
+        }
+        path == exclude
+            || path
+                .strip_prefix(exclude)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
 }
 
 fn make_error_response(code: ErrorCode, message: &str) -> Response {
@@ -244,5 +270,83 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // ── Exclude path matching ────────────────────────────────────────
+
+    fn excludes(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn test_path_excluded_exact_match_returns_true() {
+        assert!(path_excluded("/health", &excludes(&["/health"])));
+    }
+
+    #[test]
+    fn test_path_excluded_segment_boundary_prefix_returns_true() {
+        assert!(path_excluded("/public/info", &excludes(&["/public"])));
+        assert!(path_excluded("/public/a/b/c", &excludes(&["/public"])));
+    }
+
+    #[test]
+    fn test_path_excluded_partial_segment_returns_false() {
+        // The bug this guards against: `/healthz-internal` must not inherit the
+        // exemption granted to `/health`.
+        assert!(!path_excluded("/healthz-internal", &excludes(&["/health"])));
+        assert!(!path_excluded("/publicity", &excludes(&["/public"])));
+        assert!(!path_excluded("/health2", &excludes(&["/health"])));
+    }
+
+    #[test]
+    fn test_path_excluded_trailing_slash_entry_matches_both_forms() {
+        let list = excludes(&["/public/"]);
+        assert!(path_excluded("/public", &list));
+        assert!(path_excluded("/public/info", &list));
+        assert!(!path_excluded("/publicity", &list));
+    }
+
+    #[test]
+    fn test_path_excluded_empty_entry_matches_nothing() {
+        assert!(!path_excluded("/anything", &excludes(&[""])));
+        assert!(!path_excluded("/anything", &excludes(&["  "])));
+    }
+
+    #[test]
+    fn test_path_excluded_root_entry_matches_only_root() {
+        let list = excludes(&["/"]);
+        assert!(path_excluded("/", &list));
+        assert!(!path_excluded("/admin", &list));
+    }
+
+    #[test]
+    fn test_path_excluded_empty_list_returns_false() {
+        assert!(!path_excluded("/health", &[]));
+    }
+
+    #[tokio::test]
+    async fn test_auth_partial_prefix_path_still_requires_token() {
+        let app = Router::new()
+            .route("/healthz-internal", get(|| async { "leak" }))
+            .layer(middleware::from_fn_with_state(
+                test_state(),
+                auth_middleware,
+            ))
+            .with_state(test_state());
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz-internal")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], "AUTH_TOKEN_MISSING");
     }
 }

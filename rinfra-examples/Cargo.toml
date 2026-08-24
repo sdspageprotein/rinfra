@@ -29,3 +29,6 @@ axum = "0.8"
 reqwest = "0.12"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
+
+[dev-dependencies]
+async-trait = "0.1"

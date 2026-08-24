@@ -7,12 +7,21 @@ use tracing::{debug, info};
 
 /// Load config from a YAML string.
 pub fn load_from_str(yaml: &str) -> Result<RinfraConfig, AppError> {
-    serde_yaml::from_str(yaml).map_err(|e| {
+    let config: RinfraConfig = serde_yaml::from_str(yaml).map_err(|e| {
         AppError::new(
             ErrorCode::ConfigParseFailed,
             format!("failed to parse YAML config: {e}"),
         )
-    })
+    })?;
+
+    // Best effort: the raw re-parse only drives the unknown-key warning, so a
+    // shape serde_json cannot represent must not fail a config that already
+    // deserialized successfully.
+    if let Ok(raw) = serde_yaml::from_str::<Value>(yaml) {
+        warn_unknown_keys(&raw, &config);
+    }
+
+    Ok(config)
 }
 
 /// Load config from a YAML file.
@@ -70,12 +79,74 @@ pub fn load_with_env(path: &Path) -> Result<RinfraConfig, AppError> {
         info!(overrides = count, "applied env overrides");
     }
 
-    serde_json::from_value(value).map_err(|e| {
-        AppError::new(
-            ErrorCode::ConfigParseFailed,
-            format!("config deserialization failed after env override: {e}"),
-        )
-    })
+    serde_json::from_value::<RinfraConfig>(value.clone())
+        // Runs after the env merge so an override typo is reported too.
+        .inspect(|config| warn_unknown_keys(&value, config))
+        .map_err(|e| {
+            AppError::new(
+                ErrorCode::ConfigParseFailed,
+                format!("config deserialization failed after env override: {e}"),
+            )
+        })
+}
+
+/// Reports config keys that the model does not know about.
+///
+/// A misspelled or obsolete key deserializes silently — serde fills the field
+/// it never found with a default — so the setting appears to be applied while
+/// having no effect at all. Comparing the raw tree against the serialized model
+/// surfaces exactly those keys.
+fn warn_unknown_keys(raw: &Value, model: &RinfraConfig) {
+    let Ok(known) = serde_json::to_value(model) else {
+        return;
+    };
+    let mut unknown = Vec::new();
+    collect_unknown_keys(raw, &known, "", &mut unknown);
+    if unknown.is_empty() {
+        return;
+    }
+    unknown.sort();
+    // Only key paths are logged, never their values: config can hold secrets.
+    tracing::warn!(
+        count = unknown.len(),
+        keys = %unknown.join(", "),
+        "unknown config keys ignored (they have no effect)"
+    );
+}
+
+fn collect_unknown_keys(raw: &Value, known: &Value, path: &str, out: &mut Vec<String>) {
+    match (raw, known) {
+        (Value::Object(raw_map), Value::Object(known_map)) => {
+            for (key, raw_child) in raw_map {
+                let child_path = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                // `business` is an untyped extension point owned by the
+                // application, so anything under it is legitimate.
+                if child_path == "business" {
+                    continue;
+                }
+                match known_map.get(key) {
+                    Some(known_child) => {
+                        collect_unknown_keys(raw_child, known_child, &child_path, out)
+                    }
+                    None => out.push(child_path),
+                }
+            }
+        }
+        (Value::Array(raw_items), Value::Array(known_items)) => {
+            // Positional pairing: element i of the raw list corresponds to
+            // element i of the deserialized list.
+            for (index, (raw_child, known_child)) in
+                raw_items.iter().zip(known_items.iter()).enumerate()
+            {
+                collect_unknown_keys(raw_child, known_child, &format!("{path}[{index}]"), out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Scan all `RINFRA_` prefixed env vars and merge them into the Value tree.
@@ -145,6 +216,16 @@ fn parse_env_value(raw: &str) -> Value {
 mod tests {
     use super::*;
 
+    /// Serializes the tests that mutate process-wide environment variables.
+    /// Two of them override the same key, so running in parallel lets one clear
+    /// the other's value between `set_var` and the assertion.
+    static ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Ignores poisoning: a panic in one env test must not cascade into the rest.
+    fn env_guard() -> std::sync::MutexGuard<'static, ()> {
+        ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn test_load_from_str_valid_yaml() {
         let yaml = "app:\n  name: hello\n";
@@ -169,6 +250,7 @@ mod tests {
 
     #[test]
     fn test_apply_env_overrides() {
+        let _guard = env_guard();
         let mut config = RinfraConfig::default();
         assert_eq!(config.app.name, "rinfra-app");
 
@@ -180,6 +262,7 @@ mod tests {
 
     #[test]
     fn test_apply_env_overrides_log_level() {
+        let _guard = env_guard();
         let mut config = RinfraConfig::default();
         unsafe { std::env::set_var("RINFRA_PLUGINS__LOG__STDOUT__LEVEL", "trace") };
         apply_env_overrides(&mut config);
@@ -189,6 +272,7 @@ mod tests {
 
     #[test]
     fn test_deep_nested_override_cluster_mode() {
+        let _guard = env_guard();
         let mut config = RinfraConfig::default();
         assert_eq!(config.plugins.cluster.mode, "standalone");
 
@@ -214,9 +298,9 @@ mod tests {
 
     #[test]
     fn test_float_auto_detection() {
-        let v = parse_env_value("3.14");
+        let v = parse_env_value("2.5");
         assert!(v.is_number());
-        assert!((v.as_f64().unwrap() - 3.14).abs() < f64::EPSILON);
+        assert!((v.as_f64().unwrap() - 2.5).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -227,6 +311,7 @@ mod tests {
 
     #[test]
     fn test_deep_override_app_name() {
+        let _guard = env_guard();
         let mut config = RinfraConfig::default();
         assert_eq!(config.app.name, "rinfra-app");
 
@@ -249,9 +334,172 @@ mod tests {
 
     #[test]
     fn test_merge_env_skips_non_rinfra_vars() {
+        let _guard = env_guard();
         let mut val = Value::Object(Default::default());
         let count = merge_env_into_value(&mut val);
         // Should not panic; count depends on any RINFRA_ vars in test env
         assert!(count < 1000);
+    }
+
+    /// The shipped examples must survive the startup validation added in
+    /// `rinfra_core::config::validate`; a shipped file that cannot boot would
+    /// be worse than no example at all.
+    #[test]
+    fn test_example_configs_pass_startup_validation() {
+        for name in [
+            "main.example.yaml",
+            "standalone.example.yaml",
+            "worker.example.yaml",
+        ] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("config")
+                .join(name);
+            let config = load_from_file(&path)
+                .unwrap_or_else(|e| panic!("{name} should parse: {}", e.message));
+            rinfra_core::config::validate(&config)
+                .unwrap_or_else(|e| panic!("{name} should pass validation: {}", e.message));
+        }
+    }
+
+    // ── Unknown key detection ────────────────────────────────────────
+
+    /// Mirrors what `warn_unknown_keys` logs, so the paths can be asserted.
+    fn unknown_keys(yaml: &str) -> Vec<String> {
+        let config = load_from_str(yaml).unwrap();
+        let known = serde_json::to_value(&config).unwrap();
+        let raw: Value = serde_yaml::from_str(yaml).unwrap();
+        let mut out = Vec::new();
+        collect_unknown_keys(&raw, &known, "", &mut out);
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn test_collect_unknown_keys_reports_full_path_of_nested_key() {
+        let yaml = "\
+plugins:
+  net:
+    listeners:
+      - name: main
+        protocol: http
+        bind: \"0.0.0.0:8080\"
+        http:
+          middleware:
+            cors:
+              enabled: true
+              allow_methods: [GET, POST]
+";
+        assert_eq!(
+            unknown_keys(yaml),
+            vec!["plugins.net.listeners[0].http.middleware.cors.allow_methods"]
+        );
+    }
+
+    #[test]
+    fn test_collect_unknown_keys_valid_config_reports_nothing() {
+        let yaml = "\
+app:
+  name: demo
+  version: 1.0.0
+plugins:
+  ratelimit:
+    memory:
+      enabled: true
+      requests_per_second: 10
+      burst_size: 20
+      max_keys: 1000
+      idle_ttl_secs: 60
+";
+        assert!(unknown_keys(yaml).is_empty());
+    }
+
+    #[test]
+    fn test_collect_unknown_keys_example_configs_report_nothing() {
+        for name in [
+            "main.example.yaml",
+            "standalone.example.yaml",
+            "worker.example.yaml",
+        ] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("config")
+                .join(name);
+            let yaml = std::fs::read_to_string(&path).unwrap();
+            let keys = unknown_keys(&yaml);
+            assert!(
+                keys.is_empty(),
+                "{name} contains keys the model ignores: {keys:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_collect_unknown_keys_skips_business_subtree() {
+        let yaml = "\
+app:
+  name: demo
+business:
+  jwt_secret: whatever
+  a:
+    b:
+      c: 1
+";
+        assert!(unknown_keys(yaml).is_empty());
+    }
+
+    #[test]
+    fn test_collect_unknown_keys_reports_top_level_typo() {
+        let yaml = "\
+app:
+  name: demo
+plugin:
+  net: {}
+";
+        assert_eq!(unknown_keys(yaml), vec!["plugin"]);
+    }
+
+    #[test]
+    fn test_collect_unknown_keys_reports_each_listener_separately() {
+        let yaml = "\
+plugins:
+  net:
+    listeners:
+      - name: first
+        protocol: http
+        bind: \"0.0.0.0:8080\"
+      - name: second
+        protocol: http
+        bind: \"0.0.0.0:8081\"
+        http:
+          ws:
+            enabled: true
+            ping_interval: 5
+";
+        assert_eq!(
+            unknown_keys(yaml),
+            vec!["plugins.net.listeners[1].http.ws.ping_interval"]
+        );
+    }
+
+    #[test]
+    fn test_load_with_env_override_is_not_reported_as_unknown() {
+        let _guard = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rinfra.yaml");
+        std::fs::write(&path, "app:\n  name: from-file\n").unwrap();
+
+        unsafe { std::env::set_var("RINFRA_APP__NAME", "from-env") };
+        let config = load_with_env(&path).unwrap();
+        unsafe { std::env::remove_var("RINFRA_APP__NAME") };
+
+        assert_eq!(config.app.name, "from-env");
+
+        // The merged tree is what gets checked, and `app.name` is a real field.
+        let value: Value = serde_yaml::from_str("app:\n  name: from-env\n").unwrap();
+        let known = serde_json::to_value(&config).unwrap();
+        let mut out = Vec::new();
+        collect_unknown_keys(&value, &known, "", &mut out);
+        assert!(out.is_empty(), "unexpected unknown keys: {out:?}");
     }
 }

@@ -95,6 +95,43 @@ plugins:
     main_address: "127.0.0.1:7946"   # TCP address of the main node
     cluster_token: "change-me-in-production"   # Must match the main node's token
     ping_interval_secs: 10        # Heartbeat interval to the main node
+    drain_wait_secs: 10           # On shutdown, announce Draining to the main node and wait
+                                  # this long before deregistering, so peers stop routing
+                                  # new traffic here while in-flight requests finish.
+                                  # Set to 0 to skip draining and deregister immediately.
+                                  # Note: total shutdown time grows by this value — keep the
+                                  # orchestrator's terminationGracePeriodSeconds larger than
+                                  # drain_wait_secs + runtime.shutdown.grace_period_secs.
+    backend: "embedded"           # Discovery backend: embedded (default) | etcd
+                                  # embedded: this worker registers over TCP with the main node,
+                                  # which owns the registry. etcd: this worker registers itself
+                                  # in etcd under a lease and discovers peers from its own
+                                  # mirror, so no main node sits in the discovery path.
+                                  # Requires building with --features cluster-etcd.
+                                  # Mixed backends are not supported: switch the config on every
+                                  # node and roll-restart the cluster.
+
+    # ── etcd backend (only read when backend = "etcd") ────────────────────
+    # In etcd mode main_address is ignored for this worker — it registers directly
+    # with etcd instead of connecting to the main node. A non-empty value only
+    # produces a startup warning. drain_wait_secs keeps working: shutdown writes
+    # Draining under the node's own lease, waits, then revokes the lease.
+    # etcd:
+    #   endpoints:                  # Required, must not be empty; startup fails if unreachable
+    #     - "http://127.0.0.1:2379"
+    #   namespace: "/rinfra"        # Must match every other node in the cluster
+    #   lease_ttl_secs: 15          # Liveness TTL. If this worker is killed, peers stop seeing
+    #                               # it within this long. Keep-alive runs every
+    #                               # lease_ttl_secs/3 (min 1s).
+    #   connect_timeout_secs: 5     # Per-connection timeout
+    #   username: ""                # etcd RBAC user; leave empty when auth is disabled
+    #   password: ""                # Never returned by the admin API
+    #   tls:
+    #     enabled: false
+    #     ca_cert_path: ""
+    #     client_cert_path: ""      # Client cert + key together enable mTLS
+    #     client_key_path: ""
+    #     domain_name: ""           # Overrides the verified hostname when connecting by IP
 
   cache:
     memory:
@@ -108,6 +145,14 @@ plugins:
       url: "postgres://localhost:5432/rinfra"
       max_connections: 10
       idle_timeout_secs: 300
+
+  ratelimit:
+    memory:
+      enabled: false
+      requests_per_second: 100
+      burst_size: 200
+      max_keys: 100000
+      idle_ttl_secs: 300
 
   mq:
     backend: "memory"

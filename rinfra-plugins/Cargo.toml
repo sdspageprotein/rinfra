@@ -13,7 +13,7 @@ default = ["memory-cache", "metrics", "http-client", "jwt-auth", "compress",
 # All optional features enabled
 full = ["postgres", "redis", "grpc", "memory-cache", "http-client", "jwt-auth",
         "metrics", "crypto", "compress", "timer", "codec-msgpack", "codec-protobuf",
-        "nats", "redis-mq", "mysql", "sqlite", "telemetry"]
+        "nats", "redis-mq", "mysql", "sqlite", "telemetry", "cluster-etcd"]
 
 # Storage backends
 postgres = ["dep:sqlx"]
@@ -30,6 +30,12 @@ redis-mq = ["redis"]
 
 # RPC
 grpc = ["dep:tonic", "dep:tonic-health", "dep:prost-types"]
+
+# Cluster discovery backends
+# `etcd-client` 0.14 tracks tonic 0.12 / prost 0.13, matching the pins used by
+# the `grpc` feature. Newer releases moved to tonic 0.13+, which would put two
+# tonic versions in the graph whenever both features are enabled.
+cluster-etcd = ["dep:etcd-client"]
 
 # HTTP Client
 http-client = ["dep:reqwest"]
@@ -83,6 +89,7 @@ uuid = { version = "1", features = ["v4"] }
 # ── Optional (feature-gated) ────────────────────────────────────────
 aes-gcm = { version = "0.10", optional = true }
 cron = { version = "0.15", optional = true }
+etcd-client = { version = "0.14", features = ["tls"], optional = true }
 flate2 = { version = "1.1.9", optional = true }
 jsonwebtoken = { version = "9", optional = true }
 lz4_flex = { version = "0.13.0", optional = true }

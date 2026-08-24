@@ -35,6 +35,7 @@ pub enum ErrorCode {
     StoreQueryFailed,
     StoreMigrationFailed,
     StoreNotFound,
+    StoreInvalidSortField,
 
     // Cache
     CacheGetFailed,
@@ -73,11 +74,23 @@ pub enum ErrorCode {
     ClusterMainUnreachable,
     ClusterHeartbeatFailed,
     ClusterAuthFailed,
+    ClusterNodeStatusInvalid,
+    ClusterNoHealthyNode,
+    ClusterEtcdUnreachable,
+    ClusterEtcdLeaseExpired,
+    ClusterEtcdKeyCorrupt,
+    ClusterBackendUnsupported,
 
     // Auth
     AuthTokenMissing,
     AuthTokenInvalid,
     AuthTokenExpired,
+    AuthJwtSecretMissing,
+
+    // Admin
+    AdminAuthBootstrapFailed,
+    AdminTokenMissing,
+    AdminTokenInvalid,
 
     // Timer
     TimerScheduleFailed,
@@ -89,6 +102,7 @@ pub enum ErrorCode {
     FileReadFailed,
     FileWriteFailed,
     FileDeleteFailed,
+    FilePathNotAllowed,
 
     // HttpClient
     HttpRequestFailed,
@@ -137,6 +151,7 @@ impl ErrorCode {
             Self::StoreQueryFailed => "STORE_QUERY_FAILED",
             Self::StoreMigrationFailed => "STORE_MIGRATION_FAILED",
             Self::StoreNotFound => "STORE_NOT_FOUND",
+            Self::StoreInvalidSortField => "STORE_INVALID_SORT_FIELD",
             Self::CacheGetFailed => "CACHE_GET_FAILED",
             Self::CacheSetFailed => "CACHE_SET_FAILED",
             Self::CacheDeleteFailed => "CACHE_DELETE_FAILED",
@@ -159,9 +174,19 @@ impl ErrorCode {
             Self::ClusterMainUnreachable => "CLUSTER_MAIN_UNREACHABLE",
             Self::ClusterHeartbeatFailed => "CLUSTER_HEARTBEAT_FAILED",
             Self::ClusterAuthFailed => "CLUSTER_AUTH_FAILED",
+            Self::ClusterNodeStatusInvalid => "CLUSTER_NODE_STATUS_INVALID",
+            Self::ClusterNoHealthyNode => "CLUSTER_NO_HEALTHY_NODE",
+            Self::ClusterEtcdUnreachable => "CLUSTER_ETCD_UNREACHABLE",
+            Self::ClusterEtcdLeaseExpired => "CLUSTER_ETCD_LEASE_EXPIRED",
+            Self::ClusterEtcdKeyCorrupt => "CLUSTER_ETCD_KEY_CORRUPT",
+            Self::ClusterBackendUnsupported => "CLUSTER_BACKEND_UNSUPPORTED",
             Self::AuthTokenMissing => "AUTH_TOKEN_MISSING",
             Self::AuthTokenInvalid => "AUTH_TOKEN_INVALID",
             Self::AuthTokenExpired => "AUTH_TOKEN_EXPIRED",
+            Self::AuthJwtSecretMissing => "AUTH_JWT_SECRET_MISSING",
+            Self::AdminAuthBootstrapFailed => "ADMIN_AUTH_BOOTSTRAP_FAILED",
+            Self::AdminTokenMissing => "ADMIN_TOKEN_MISSING",
+            Self::AdminTokenInvalid => "ADMIN_TOKEN_INVALID",
             Self::TimerScheduleFailed => "TIMER_SCHEDULE_FAILED",
             Self::TimerTaskNotFound => "TIMER_TASK_NOT_FOUND",
             Self::TimerInvalidSchedule => "TIMER_INVALID_SCHEDULE",
@@ -169,6 +194,7 @@ impl ErrorCode {
             Self::FileReadFailed => "FILE_READ_FAILED",
             Self::FileWriteFailed => "FILE_WRITE_FAILED",
             Self::FileDeleteFailed => "FILE_DELETE_FAILED",
+            Self::FilePathNotAllowed => "FILE_PATH_NOT_ALLOWED",
             Self::HttpRequestFailed => "HTTP_REQUEST_FAILED",
             Self::HttpTimeout => "HTTP_TIMEOUT",
             Self::LockAcquireFailed => "LOCK_ACQUIRE_FAILED",
@@ -203,6 +229,7 @@ impl ErrorCode {
             Self::StoreQueryFailed => 500,
             Self::StoreMigrationFailed => 500,
             Self::StoreNotFound => 404,
+            Self::StoreInvalidSortField => 400,
             Self::CacheGetFailed => 500,
             Self::CacheSetFailed => 500,
             Self::CacheDeleteFailed => 500,
@@ -225,9 +252,19 @@ impl ErrorCode {
             Self::ClusterMainUnreachable => 503,
             Self::ClusterHeartbeatFailed => 500,
             Self::ClusterAuthFailed => 401,
+            Self::ClusterNodeStatusInvalid => 400,
+            Self::ClusterNoHealthyNode => 503,
+            Self::ClusterEtcdUnreachable => 503,
+            Self::ClusterEtcdLeaseExpired => 503,
+            Self::ClusterEtcdKeyCorrupt => 500,
+            Self::ClusterBackendUnsupported => 500,
             Self::AuthTokenMissing => 401,
             Self::AuthTokenInvalid => 401,
             Self::AuthTokenExpired => 401,
+            Self::AuthJwtSecretMissing => 500,
+            Self::AdminAuthBootstrapFailed => 500,
+            Self::AdminTokenMissing => 401,
+            Self::AdminTokenInvalid => 401,
             Self::TimerScheduleFailed => 500,
             Self::TimerTaskNotFound => 404,
             Self::TimerInvalidSchedule => 400,
@@ -235,6 +272,7 @@ impl ErrorCode {
             Self::FileReadFailed => 500,
             Self::FileWriteFailed => 500,
             Self::FileDeleteFailed => 500,
+            Self::FilePathNotAllowed => 400,
             Self::HttpRequestFailed => 502,
             Self::HttpTimeout => 504,
             Self::LockAcquireFailed => 500,
@@ -301,6 +339,70 @@ mod tests {
         assert_eq!(
             ErrorCode::RateLimitExceeded.i18n_key(),
             "error.rate_limit_exceeded"
+        );
+    }
+
+    #[test]
+    fn test_error_code_as_str_hardening_codes_return_expected_strings() {
+        assert_eq!(
+            ErrorCode::AuthJwtSecretMissing.as_str(),
+            "AUTH_JWT_SECRET_MISSING"
+        );
+        assert_eq!(
+            ErrorCode::AdminAuthBootstrapFailed.as_str(),
+            "ADMIN_AUTH_BOOTSTRAP_FAILED"
+        );
+        assert_eq!(
+            ErrorCode::FilePathNotAllowed.as_str(),
+            "FILE_PATH_NOT_ALLOWED"
+        );
+        assert_eq!(
+            ErrorCode::StoreInvalidSortField.as_str(),
+            "STORE_INVALID_SORT_FIELD"
+        );
+    }
+
+    #[test]
+    fn test_error_code_http_status_hardening_codes_return_expected_status() {
+        assert_eq!(ErrorCode::AuthJwtSecretMissing.http_status(), 500);
+        assert_eq!(ErrorCode::AdminAuthBootstrapFailed.http_status(), 500);
+        assert_eq!(ErrorCode::FilePathNotAllowed.http_status(), 400);
+        assert_eq!(ErrorCode::StoreInvalidSortField.http_status(), 400);
+    }
+
+    #[test]
+    fn test_error_code_admin_token_codes_return_expected_str_and_status() {
+        assert_eq!(ErrorCode::AdminTokenMissing.as_str(), "ADMIN_TOKEN_MISSING");
+        assert_eq!(ErrorCode::AdminTokenInvalid.as_str(), "ADMIN_TOKEN_INVALID");
+        assert_eq!(ErrorCode::AdminTokenMissing.http_status(), 401);
+        assert_eq!(ErrorCode::AdminTokenInvalid.http_status(), 401);
+        assert_eq!(
+            ErrorCode::AdminTokenMissing.i18n_key(),
+            "error.admin_token_missing"
+        );
+        assert_eq!(
+            ErrorCode::AdminTokenInvalid.i18n_key(),
+            "error.admin_token_invalid"
+        );
+    }
+
+    #[test]
+    fn test_error_code_i18n_key_hardening_codes_return_lower_snake_case() {
+        assert_eq!(
+            ErrorCode::AuthJwtSecretMissing.i18n_key(),
+            "error.auth_jwt_secret_missing"
+        );
+        assert_eq!(
+            ErrorCode::AdminAuthBootstrapFailed.i18n_key(),
+            "error.admin_auth_bootstrap_failed"
+        );
+        assert_eq!(
+            ErrorCode::FilePathNotAllowed.i18n_key(),
+            "error.file_path_not_allowed"
+        );
+        assert_eq!(
+            ErrorCode::StoreInvalidSortField.i18n_key(),
+            "error.store_invalid_sort_field"
         );
     }
 

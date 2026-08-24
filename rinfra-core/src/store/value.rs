@@ -213,7 +213,7 @@ mod tests {
         assert_eq!(42i64.into_db_value(), DbValue::Int(42));
         assert_eq!(true.into_db_value(), DbValue::Bool(true));
         assert_eq!("hi".into_db_value(), DbValue::Text("hi".into()));
-        assert_eq!(3.14f64.into_db_value(), DbValue::Float(3.14));
+        assert_eq!(2.5f64.into_db_value(), DbValue::Float(2.5));
     }
 
     #[test]

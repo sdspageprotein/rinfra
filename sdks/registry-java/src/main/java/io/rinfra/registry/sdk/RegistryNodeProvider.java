@@ -37,7 +37,11 @@ public final class RegistryNodeProvider implements NodeProvider {
             if (metadataNode.isObject()) {
                 metadataNode.fields().forEachRemaining(e -> metadata.put(e.getKey(), e.getValue().asText("")));
             }
-            result.add(new NodeInfo(id, List.copyOf(endpoints), Map.copyOf(metadata)));
+            String status = node.path("status").asText("");
+            if (status.isBlank()) {
+                status = NodeInfo.STATUS_ONLINE;
+            }
+            result.add(new NodeInfo(id, List.copyOf(endpoints), Map.copyOf(metadata), status));
         }
         return result;
     }

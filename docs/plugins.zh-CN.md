@@ -39,7 +39,7 @@ Application::build()
 
 | 插件 | AppState 访问器 | 后端 | Feature |
 |------|-----------------|------|---------|
-| `store.postgres` | `state.store()` / `state.db()` | PostgreSQL (sqlx) | — |
+| `store.postgres` | `state.store()` / `state.db()` | PostgreSQL (sqlx) | `postgres` |
 | `store.mysql` | `state.store()` / `state.db()` | MySQL (sqlx) | `mysql` |
 | `store.sqlite` | `state.store()` / `state.db()` | SQLite (sqlx) | `sqlite` |
 
@@ -147,6 +147,36 @@ let handle = lock.acquire("my-resource", Duration::from_secs(10)).await?;
 // ... 临界区 ...
 lock.release(&handle).await?;
 ```
+
+### 服务发现
+
+| 后端 | AppState 访问器 | 事实源 |
+|------|-----------------|--------|
+| `cluster`（embedded，默认） | `state.node_registry()` | Main 节点的内存注册表 |
+| `cluster`（etcd） | `state.node_registry()` | etcd 中 `<namespace>/nodes/` 前缀下的键空间 |
+
+由 `plugins.cluster.backend` 选择。两种后端暴露相同的 `NodeRegistry` / `NodeStatusWriter`
+trait，也使用相同的 TCP 协议，因此切换后端时业务代码与四种语言 SDK 都无需改动：
+
+```rust
+let registry = state.node_registry().unwrap();
+let online = registry.discover(&DiscoveryFilter::default()).await?;   // 仅 Online 节点
+let all = registry.list_nodes().await?;                              // 含 Offline / Draining
+```
+
+| | `embedded` | `etcd` |
+| --- | --- | --- |
+| 外部依赖 | 无 | 一套 etcd 集群 |
+| Main 节点故障 | 服务发现中断，直到 Worker 重连 | 服务发现不受影响 |
+| 多个 Main 节点 | 各自持有私有注册表，视图不一致 | 读取同一份键空间，视图一致 |
+| 存活信号 | TCP 心跳，随后按 `offline_ttl_secs` 驱逐 | etcd 租约，按 `lease_ttl_secs` 过期 |
+| 注册中心故障 | 不适用 | 继续返回最后一份节点列表并标记为 stale |
+| 编译 | 默认 | 需 `--features cluster-etcd` |
+
+单 Main 节点部署、开发环境、以及不希望引入额外依赖的场景选 `embedded`；要求服务发现在 Main
+节点挂掉后继续可用，或需要多个 Main 节点给出一致节点列表的场景选 `etcd`。不支持混合模式：
+切换时需修改所有节点的 `backend` 并滚动重启。完整配置项见
+[configuration.zh-CN.md](configuration.zh-CN.md#pluginsclusteretcd--etcd-后端)。
 
 ### 定时器
 
@@ -295,6 +325,54 @@ let decoded = json.decode::<MyStruct>(&bytes)?;
 | `audit` | TCP 连接/断开审计（自动） |
 
 可通过 `ApplicationBuilder::tcp_middleware()` 自定义。
+
+---
+
+## Cargo features
+
+引入重型依赖的后端都由 `rinfra-plugins` 的 Cargo feature 控制。未列入下表的插件
+始终编译进来：`mq.memory`、`ratelimit.memory`、`lock`（内存）、`codec.json`、
+`file_store.local`、`audit.file`、`i18n.file`、`config_watch`、`script.*`、`health`
+以及内嵌集群注册表。
+
+| Feature | 启用内容 | 额外依赖 | 属于 `default` |
+|---------|----------|----------|----------------|
+| `postgres` | `store.postgres` | `sqlx`（postgres 驱动） | 否 |
+| `mysql` | `store.mysql` | `sqlx` + `sqlx/mysql` | 否 |
+| `sqlite` | `store.sqlite` | `sqlx` + `sqlx/sqlite` | 否 |
+| `memory-cache` | `cache.memory`、`cache.multilevel` 的 L1 | `moka` | 是 |
+| `redis` | `cache.redis`、`lock`（redis）、`ratelimit.redis`、`cache.multilevel` 的 L2 | `redis` | 否 |
+| `nats` | `mq.nats` | `async-nats` | 否 |
+| `redis-mq` | `mq.redis_streams`（隐含 `redis`） | `redis` | 否 |
+| `grpc` | gRPC 服务端与 gRPC 健康检查服务 | `tonic`、`tonic-health`、`prost-types` | 否 |
+| `cluster-etcd` | etcd 服务发现后端 | `etcd-client` | 否 |
+| `http-client` | `state.http_client()`、CLI HTTP runner | `reqwest` | 是 |
+| `jwt-auth` | `auth` HTTP 中间件 | `jsonwebtoken` | 是 |
+| `metrics` | `metrics` 插件与 `/metrics` 端点 | `metrics-exporter-prometheus` | 是 |
+| `telemetry` | `telemetry` 插件、OTLP 链路导出 | `opentelemetry*`、`tracing-opentelemetry` | 否 |
+| `crypto` | `crypto.aesgcm` 与各密钥提供者 | `aes-gcm` | 是 |
+| `compress` | LZ4 / gzip 压缩工具 | `lz4_flex`、`flate2` | 是 |
+| `timer` | `timer.simple`（Delay / Interval / Cron） | `cron` | 是 |
+| `codec-msgpack` | `codec.msgpack` | `rmp-serde` | 是 |
+| `codec-protobuf` | `codec.protobuf` | `prost`、`prost-types` | 是 |
+
+两个聚合 feature 由上面 18 个叶子 feature 组合而成：
+
+| 聚合 feature | 成分 |
+|--------------|------|
+| `default` | `memory-cache`、`metrics`、`http-client`、`jwt-auth`、`compress`、`timer`、`crypto`、`codec-msgpack`、`codec-protobuf` |
+| `full` | 全部 18 个：`default` 加上 `postgres`、`mysql`、`sqlite`、`redis`、`redis-mq`、`nats`、`grpc`、`cluster-etcd`、`telemetry` |
+
+```bash
+# 默认组合
+cargo build -p rinfra-plugins
+
+# 全部后端
+cargo build -p rinfra-plugins --features full
+
+# 仅 Postgres 存储 + Redis 缓存
+cargo build -p rinfra-plugins --no-default-features --features postgres,redis
+```
 
 ---
 

@@ -76,15 +76,22 @@ impl HttpServer {
 
         info!(addr = %addr, "HTTP server listening");
 
-        axum::serve(listener, router)
-            .with_graceful_shutdown(shutdown.cancelled_owned())
-            .await
-            .map_err(|e| {
-                AppError::new(
-                    ErrorCode::ServerStartFailed,
-                    format!("HTTP server error: {e}"),
-                )
-            })
+        // `into_make_service_with_connect_info` is what puts
+        // `ConnectInfo<SocketAddr>` into request extensions. Without it the rate
+        // limiter's "ip" key strategy silently degrades to a single global
+        // bucket, because its client-address lookup never finds anything.
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown.cancelled_owned())
+        .await
+        .map_err(|e| {
+            AppError::new(
+                ErrorCode::ServerStartFailed,
+                format!("HTTP server error: {e}"),
+            )
+        })
     }
 }
 

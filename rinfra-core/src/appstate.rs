@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use crate::audit::AuditLogger;
 use crate::cache::Cache;
-use crate::cluster::NodeRegistry;
+use crate::cluster::{ClusterBackendReporter, NodeRegistry, NodeStatusWriter};
 use crate::codec::CodecRegistry;
 use crate::config::RinfraConfig;
 use crate::crypto::Crypto;
@@ -108,6 +108,21 @@ impl AppState {
 
     pub fn node_registry(&self) -> Option<&Arc<dyn NodeRegistry>> {
         self.get::<Arc<dyn NodeRegistry>>()
+    }
+
+    /// Present only on nodes owning the authoritative registry (the main node).
+    /// `None` means this process cannot apply status changes.
+    pub fn node_status_writer(&self) -> Option<&Arc<dyn NodeStatusWriter>> {
+        self.get::<Arc<dyn NodeStatusWriter>>()
+    }
+
+    /// Health of the discovery backend itself.
+    ///
+    /// `None` under the embedded backend, which has no external dependency to
+    /// report on; callers should fall back to
+    /// [`ClusterBackendStatus::embedded()`].
+    pub fn cluster_backend(&self) -> Option<&Arc<dyn ClusterBackendReporter>> {
+        self.get::<Arc<dyn ClusterBackendReporter>>()
     }
 
     pub fn codecs(&self) -> Option<&CodecRegistry> {

@@ -11,7 +11,9 @@ use rinfra_core::appstate::AppState;
 use rinfra_core::plugin::HealthStatus;
 use serde::Serialize;
 
-pub use checkers::{CacheHealthChecker, MessageBusHealthChecker, StoreHealthChecker};
+pub use checkers::{
+    CacheHealthChecker, EtcdHealthChecker, MessageBusHealthChecker, StoreHealthChecker,
+};
 
 #[derive(Serialize)]
 struct LivenessResponse {
