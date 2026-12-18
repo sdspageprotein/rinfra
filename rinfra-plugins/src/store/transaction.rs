@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use rinfra_core::error::{AppError, ErrorCode};
 use rinfra_core::store::{DbExecutor, DbRow, DbValue, Transaction};
-use sqlx::{Column, Postgres, Row, TypeInfo};
+use sqlx::Postgres;
 use tokio::sync::Mutex;
 
 /// PostgreSQL transaction wrapper.
@@ -46,7 +46,9 @@ impl DbExecutor for PgTransaction {
         let rows = q.fetch_all(&mut **tx).await.map_err(|e| {
             AppError::new(ErrorCode::StoreQueryFailed, format!("tx query failed: {e}"))
         })?;
-        rows.iter().map(pg_row_to_db_row).collect()
+        rows.iter()
+            .map(super::executor::pg_row_to_db_row)
+            .collect()
     }
 
     async fn query_one(&self, sql: &str, params: &[DbValue]) -> Result<Option<DbRow>, AppError> {
@@ -62,7 +64,7 @@ impl DbExecutor for PgTransaction {
             AppError::new(ErrorCode::StoreQueryFailed, format!("tx query_one failed: {e}"))
         })?;
         match row {
-            Some(r) => Ok(Some(pg_row_to_db_row(&r)?)),
+            Some(r) => Ok(Some(super::executor::pg_row_to_db_row(&r)?)),
             None => Ok(None),
         }
     }
@@ -103,36 +105,4 @@ fn bind_param<'q>(
         DbValue::Text(v) => q.bind(v.as_str()),
         DbValue::Bytes(v) => q.bind(v.as_slice()),
     }
-}
-
-fn pg_row_to_db_row(row: &sqlx::postgres::PgRow) -> Result<DbRow, AppError> {
-    let columns: Vec<String> = row.columns().iter().map(|c| c.name().to_string()).collect();
-    let mut values = Vec::with_capacity(columns.len());
-    for col in row.columns() {
-        let type_name = col.type_info().name();
-        let val = match type_name {
-            "BOOL" => {
-                let v: Option<bool> = row.try_get(col.ordinal()).ok();
-                v.map(DbValue::Bool).unwrap_or(DbValue::Null)
-            }
-            "INT2" | "INT4" | "INT8" => {
-                let v: Option<i64> = row.try_get(col.ordinal()).ok();
-                v.map(DbValue::Int).unwrap_or(DbValue::Null)
-            }
-            "FLOAT4" | "FLOAT8" | "NUMERIC" => {
-                let v: Option<f64> = row.try_get(col.ordinal()).ok();
-                v.map(DbValue::Float).unwrap_or(DbValue::Null)
-            }
-            "BYTEA" => {
-                let v: Option<Vec<u8>> = row.try_get(col.ordinal()).ok();
-                v.map(DbValue::Bytes).unwrap_or(DbValue::Null)
-            }
-            _ => {
-                let v: Option<String> = row.try_get(col.ordinal()).ok();
-                v.map(DbValue::Text).unwrap_or(DbValue::Null)
-            }
-        };
-        values.push(val);
-    }
-    Ok(DbRow::new(columns, values))
 }

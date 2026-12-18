@@ -215,4 +215,47 @@ mod tests {
         store.disconnect().await.unwrap();
         assert!(!store.health_check().await.unwrap());
     }
+
+    #[tokio::test]
+    #[ignore = "requires a running Postgres instance at localhost:5432"]
+    async fn test_postgres_integer_width_mapping() {
+        use rinfra_core::store::{DbConnection, DbExecutor};
+
+        let config = PostgresConfig {
+            enabled: true,
+            url: "postgres://rinfra:rinfra@localhost:5432/rinfra".to_string(),
+            max_connections: 2,
+            idle_timeout_secs: 60,
+            migrations_path: None,
+            slow_query_threshold_ms: 200,
+            ..Default::default()
+        };
+        let store = PostgresStore::new(config);
+        store.connect().await.unwrap();
+
+        let executor = store.executor().await.unwrap();
+        let rows = executor
+            .query(
+                "SELECT 10000::INT2 AS int2_value, 10000::INT4 AS int4_value, \
+                        10000::INT8 AS int8_value, NULL::INT4 AS null_value",
+                &[],
+            )
+            .await
+            .unwrap();
+        let row = rows.first().unwrap();
+        assert_eq!(row.get::<i64>("int2_value").unwrap(), 10_000);
+        assert_eq!(row.get::<i64>("int4_value").unwrap(), 10_000);
+        assert_eq!(row.get::<i64>("int8_value").unwrap(), 10_000);
+        assert_eq!(row.get::<Option<i64>>("null_value").unwrap(), None);
+
+        let tx = store.begin().await.unwrap();
+        let rows = tx
+            .query("SELECT 10000::INT4 AS int4_value", &[])
+            .await
+            .unwrap();
+        assert_eq!(rows[0].get::<i64>("int4_value").unwrap(), 10_000);
+        tx.rollback().await.unwrap();
+
+        store.disconnect().await.unwrap();
+    }
 }
