@@ -66,6 +66,15 @@ impl LocalFileStore {
         let mut full = self.root.clone();
         for part in stack {
             full.push(part);
+            match std::fs::symlink_metadata(&full) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(self.reject(path, "symbolic links are not allowed"));
+                }
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(AppError::new(ErrorCode::FileReadFailed, e.to_string()));
+                }
+                _ => {}
+            }
         }
         Ok(full)
     }
@@ -162,6 +171,9 @@ impl FileStore for LocalFileStore {
                     format!("failed to read metadata: {e}"),
                 )
             })?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
             let relative = make_relative(&self.root, &entry.path());
             entries.push(FileInfo {
                 path: relative,
@@ -220,6 +232,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = LocalFileStore::new(dir.path());
         (store, dir)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejects_symlinks_inside_store() {
+        let (store, dir) = temp_store().await;
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
+        assert!(store.put("link/value", b"x").await.is_err());
+        assert!(!outside.path().join("value").exists());
+        assert!(store.list("link").await.is_err());
     }
 
     #[tokio::test]

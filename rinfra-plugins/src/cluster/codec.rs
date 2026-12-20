@@ -2,6 +2,10 @@ use bytes::{Bytes, BytesMut};
 use rinfra_core::cluster::ClusterMessage;
 use tokio_util::codec::{Decoder, Encoder, LengthDelimitedCodec};
 
+// Aggregate responses can contain many individually valid registrations.
+const MAX_REQUEST: usize = 64 * 1024;
+const MAX_SNAPSHOT: usize = 8 * 1024 * 1024;
+
 /// Framed codec: 4-byte big-endian length prefix + JSON payload.
 pub struct ClusterCodec {
     inner: LengthDelimitedCodec,
@@ -11,9 +15,17 @@ impl ClusterCodec {
     pub fn new() -> Self {
         Self {
             inner: LengthDelimitedCodec::builder()
-                .max_frame_length(64 * 1024)
+                .max_frame_length(MAX_REQUEST)
                 .new_codec(),
         }
+    }
+
+    /// Use on the client side to receive aggregate NodeList responses.
+    /// The gateway keeps its smaller inbound limit for worker requests.
+    pub fn for_client() -> Self {
+        let mut codec = Self::new();
+        codec.inner.set_max_frame_length(MAX_SNAPSHOT);
+        codec
     }
 }
 
@@ -39,7 +51,15 @@ impl Encoder<ClusterMessage> for ClusterCodec {
     fn encode(&mut self, item: ClusterMessage, dst: &mut BytesMut) -> Result<(), Self::Error> {
         let json = serde_json::to_vec(&item)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        self.inner.encode(Bytes::from(json), dst)
+        let limit = if matches!(item, ClusterMessage::NodeList { .. }) {
+            MAX_SNAPSHOT
+        } else {
+            MAX_REQUEST
+        };
+        LengthDelimitedCodec::builder()
+            .max_frame_length(limit)
+            .new_codec()
+            .encode(Bytes::from(json), dst)
     }
 }
 
@@ -69,6 +89,25 @@ mod tests {
             ClusterMessage::Register { node_id, .. } => assert_eq!(node_id, "w1"),
             _ => panic!("wrong variant"),
         }
+    }
+
+    #[test]
+    fn aggregate_response_limit_does_not_relax_request_limits() {
+        let mut client = ClusterCodec::for_client();
+        let mut buf = BytesMut::new();
+        let msg = ClusterMessage::Register {
+            node_id: "test".into(),
+            role: NodeRole::Worker,
+            endpoints: vec![],
+            metadata: HashMap::from([("value".into(), "x".repeat(MAX_REQUEST))]),
+            token: String::new(),
+            trace_context: None,
+        };
+        assert!(client.encode(msg, &mut buf).is_err());
+        let mut header = BytesMut::from(&((MAX_REQUEST + 1) as u32).to_be_bytes()[..]);
+        assert!(ClusterCodec::new().decode(&mut header).is_err());
+        let mut header = BytesMut::from(&((MAX_SNAPSHOT + 1) as u32).to_be_bytes()[..]);
+        assert!(client.decode(&mut header).is_err());
     }
 
     #[test]

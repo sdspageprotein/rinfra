@@ -37,6 +37,10 @@ This document lists all public traits, structs, and key functions in `rinfra-cor
 
 ## Entry API
 
+### `Infrastructure`
+
+`Infrastructure::builder()` configures plugins in an existing Tokio service. `build().await?` returns the lifecycle owner. `state()` clones `Arc<AppState>` and `take_routers()` takes the plugin routes. Use `stop_accepting()` to stop intake and await `shutdown().await?` for cleanup. `InfrastructureBuilder` and `ApplicationBuilder` both support `provide`, `provide_managed` and `provide_store`. See [embedding and migration](embedding.md).
+
 ### `rinfra_plugins::run(opts: RunOptions)`
 
 One-stop framework entry: parses CLI arguments, loads configuration, builds plugins, and starts all listeners.
@@ -63,13 +67,18 @@ Application::builder()
     .config_path("config/custom.yaml")
     .plugin(Box::new(MyPlugin))
     .http_router("main", |state| router)
+    .map_http_router("main", |r| r.layer(layer))
     .tcp_handler("tcp", handler)
     .http_middleware(Arc::new(MyMiddleware))
     .tcp_middleware(Arc::new(MyTcpMiddleware))
     .byte_transform(Arc::new(MyTransform))
-    .build().await?
+    .build()?
     .run().await?;
 ```
+
+`Application` requires `runtime` and HTTP routes require `http-server`. `RunOptions` also supports `map_http_router`. With multiple HTTP listeners use `ctx.add_router_for("internal", router)` in plugins.
+
+`Application::run_until(stop)` accepts a `Future<Output = ()>` as the shutdown signal. Use `app.run_until(token.cancelled()).await?` to let the host initiate shutdown and wait for asynchronous cleanup.
 
 ---
 
@@ -91,6 +100,10 @@ pub struct AppState {
 | `cache()` | `Option<&Arc<dyn Cache>>` | cache.* |
 | `store()` | `Option<&Arc<dyn Store>>` | store.* |
 | `db()` | `Option<&Arc<dyn DbConnection>>` | store.* |
+| `db_named(name)` | `Option<&Arc<dyn DbConnection>>` | store.* |
+| `cache_named(name)` | `Option<&Arc<dyn Cache>>` | cache.* |
+| `ratelimiter_named(name)` | `Option<&Arc<dyn RateLimiter>>` | ratelimit.* |
+| `get_named::<T>(name)` | `Option<&T>` | PluginContext |
 | `stores()` | `Option<&StoreRegistry>` | store.* |
 | `message_bus()` | `Option<&Arc<dyn MessageBus>>` | mq.* |
 | `ratelimiter()` | `Option<&Arc<dyn RateLimiter>>` | ratelimit.* |
@@ -106,7 +119,7 @@ pub struct AppState {
 | `codecs()` | `Option<&CodecRegistry>` | codec.* |
 | `node_registry()` | `Option<&Arc<dyn NodeRegistry>>` | cluster (main **and** worker) |
 | `node_status_writer()` | `Option<&Arc<dyn NodeStatusWriter>>` | cluster (main only under `embedded`; every node under `etcd`) |
-| `cluster_backend()` | `Option<&Arc<dyn ClusterBackendReporter>>` | cluster (`etcd` backend only; absence means `embedded`) |
+| `cluster_backend()` | `Option<&Arc<dyn ClusterBackendReporter>>` | Provided by etcd or a plugin. Admin reports external discovery as unhealthy if the reporter is absent. |
 | `health_checkers()` | `Option<&HealthCheckerRegistry>` | automatic |
 | `uptime_secs()` | `u64` | — |
 
@@ -133,6 +146,7 @@ let exists: bool = state.has::<MyType>();
 #[async_trait]
 pub trait Plugin: Send + Sync + 'static {
     fn manifest(&self) -> &PluginManifest;
+    fn validate(&self, config: &RinfraConfig) -> Result<(), AppError> { Ok(()) }
     async fn build(&self, ctx: &mut PluginContext) -> Result<(), AppError>;
     async fn shutdown(&self) -> Result<(), AppError> { Ok(()) }
 }
@@ -146,6 +160,13 @@ Context during plugin `build` for registering components.
 ctx.config()                        // read configuration
 ctx.set::<T>(value)                 // register arbitrary component
 ctx.get::<T>()                      // read registered component
+ctx.register_named("tenant", value)?
+ctx.get_named::<T>("tenant")
+ctx.register_db("analytics", db)?
+ctx.default_db_as::<PostgresStore>()
+ctx.bind_after_resolve(factory)
+ctx.register_cache("sessions", cache)?
+ctx.register_ratelimiter("upload", limiter)?
 ctx.set_cache(Arc<dyn Cache>)       // register cache
 ctx.set_store(Arc<dyn Store>)       // register store
 ctx.set_message_bus(Arc<dyn MessageBus>)
@@ -154,6 +175,8 @@ ctx.add_codec(Box<dyn Codec>)
 ctx.add_health_checker(Arc<dyn HealthCheckable>)
 ctx.add_shutdown_hook(|| async { Ok(()) })
 ```
+
+Use `.plugin(...)` to append a plugin and `.replace_plugin(...)` to replace a built-in by name. See [native SDKs and named instances](plugins.md#native-sdks-and-named-instances).
 
 ### `HealthCheckable` trait
 
@@ -239,6 +262,8 @@ pub trait ByteTransform: Send + Sync + 'static {
 
 ## Data storage
 
+`GenericRepository` and entity queries require `repository`. `PostgresStore`, `MysqlStore` and `SqliteStore` support `from_pool`, `from_owned_pool` and `pool().await`.
+
 ### `Store` trait
 
 ```rust
@@ -254,11 +279,22 @@ pub trait Store: Send + Sync + 'static {
 
 ```rust
 #[async_trait]
-pub trait DbConnection: Send + Sync + 'static {
+pub trait DbConnection: Store {
+    fn dialect(&self) -> SqlDialect { SqlDialect::Postgres }
+    async fn executor(&self) -> Result<Box<dyn DbExecutor>, AppError>;
+    async fn begin(&self) -> Result<Box<dyn Transaction>, AppError>;
+    async fn query_returning(&self, sql: &str, params: &[DbValue]) -> Result<Vec<DbRow>, AppError> {
+        let tx = self.begin().await?;
+        let rows = tx.query(sql, params).await;
+        tx.finish(rows).await
+    }
+}
+
+#[async_trait]
+pub trait DbExecutor: Send + Sync {
     async fn execute(&self, sql: &str, params: &[DbValue]) -> Result<u64, AppError>;
     async fn query(&self, sql: &str, params: &[DbValue]) -> Result<Vec<DbRow>, AppError>;
     async fn query_one(&self, sql: &str, params: &[DbValue]) -> Result<Option<DbRow>, AppError>;
-    async fn begin(&self) -> Result<Box<dyn Transaction>, AppError>;
 }
 ```
 
@@ -357,17 +393,29 @@ pub struct HttpResponse {
 ```rust
 #[async_trait]
 pub trait DistributedLock: Send + Sync + 'static {
-    async fn try_acquire(&self, key: &str, ttl: Duration) -> Result<Option<LockHandle>, AppError>;
-    async fn acquire(&self, key: &str, ttl: Duration) -> Result<LockHandle, AppError>;
-    async fn release(&self, handle: &LockHandle) -> Result<(), AppError>;
-    async fn extend(&self, handle: &LockHandle, ttl: Duration) -> Result<(), AppError>;
+    fn lock_name(&self) -> &str;
+    fn supports_cluster(&self) -> bool {
+        false
+    }
+    async fn try_acquire(&self, key: &str, ttl_secs: u64) -> Result<Option<LockHandle>, AppError>;
+    async fn acquire(
+        &self,
+        key: &str,
+        ttl_secs: u64,
+        wait_timeout_secs: u64,
+    ) -> Result<LockHandle, AppError>;
+    async fn release(&self, handle: &LockHandle) -> Result<bool, AppError>;
+    async fn extend(&self, handle: &LockHandle, ttl_secs: u64) -> Result<bool, AppError>;
 }
 
 pub struct LockHandle {
     pub key: String,
     pub token: String,
+    pub acquired_at_ms: u64,
 }
 ```
+
+The built-in timer accepts cluster tasks only when the lock returns `true` from `supports_cluster()`. Custom backends should opt in only when separate processes coordinate through the same lock store.
 
 ---
 
@@ -378,28 +426,31 @@ pub struct LockHandle {
 ```rust
 #[async_trait]
 pub trait TimerEngine: Send + Sync + 'static {
-    fn name(&self) -> &str;
-    async fn schedule(&self, task: TimerTask, handler: Arc<dyn TimerHandler>) -> Result<String, AppError>;
-    async fn cancel(&self, task_id: &str) -> Result<(), AppError>;
+    fn engine_name(&self) -> &str;
+    async fn schedule(&self, task: TimerTask, handler: Arc<dyn TimerHandler>) -> Result<(), AppError>;
+    async fn cancel(&self, task_id: &str) -> Result<bool, AppError>;
     async fn list_tasks(&self) -> Vec<TimerTaskInfo>;
-    async fn shutdown(&self);
+    async fn shutdown(&self) -> Result<(), AppError>;
 }
 ```
 
 ### `TimerTask`
 
 ```rust
-TimerTask::new("name", TimerSchedule::interval(Duration::from_secs(60)), handler)
-    .scope(TimerScope::Node)       // or TimerScope::Cluster
-    .lock_ttl(30)                  // cluster lock TTL (seconds)
+let task = TimerTask::new("report", TimerSchedule::Interval { secs: 60 }, vec![])
+    .cluster_id("billing.report")
+    .lock_ttl(300);
 ```
+
+The default scope is `TimerScope::Node`. Calling `.scope(TimerScope::Cluster)` uses the task name as a shared ID. Use `.cluster_id(...)` to set both cluster scope and a stable ID.
 
 ### `TimerSchedule`
 
 ```rust
-TimerSchedule::delay(Duration)           // one-shot after delay
-TimerSchedule::interval(Duration)        // fixed interval
-TimerSchedule::cron("0 */5 * * * *")     // cron expression
+TimerSchedule::Delay { secs: 10 }
+TimerSchedule::Interval { secs: 60 }
+TimerSchedule::Cron { expr: "0 */5 * * * *".into() }
+TimerSchedule::Once { at_unix_ms: 1_900_000_000_000 }
 ```
 
 ---
@@ -629,7 +680,7 @@ both backends share one code path.
 #[async_trait]
 pub trait ServiceRegistrar: NodeStatusWriter {
     /// Registers or overwrites a node, returning a handle whose
-    /// `liveness_token` is the etcd lease id (`0` for the embedded backend).
+    /// `liveness_token` is the initial etcd lease id (`0` for the embedded backend).
     async fn register(&self, node: &NodeInfo) -> Result<RegistrationHandle, AppError>;
 
     /// Refreshes liveness: lease keep-alive under etcd, `last_seen_unix_ms`
@@ -638,6 +689,23 @@ pub trait ServiceRegistrar: NodeStatusWriter {
 
     /// Removes the node. Absent nodes are not an error.
     async fn deregister(&self, node_id: &str) -> Result<(), AppError>;
+
+    async fn on_connection_lost(&self, node_id: &str) -> Result<(), AppError> {
+        self.deregister(node_id).await
+    }
+
+    async fn set_registration_status(&self, handle: &RegistrationHandle, status: NodeStatus)
+        -> Result<(), AppError> {
+        self.set_node_status(&handle.node_id, status).await
+    }
+
+    async fn deregister_registration(&self, handle: &RegistrationHandle) -> Result<(), AppError> {
+        self.deregister(&handle.node_id).await
+    }
+
+    async fn on_registration_lost(&self, handle: &RegistrationHandle) -> Result<(), AppError> {
+        self.on_connection_lost(&handle.node_id).await
+    }
 }
 ```
 

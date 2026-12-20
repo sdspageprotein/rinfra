@@ -37,6 +37,10 @@
 
 ## 入口 API
 
+### `Infrastructure`
+
+`Infrastructure::builder()` 可在已有 Tokio 服务中构建插件。`build().await?` 返回管理生命周期的宿主对象。`state()` 克隆 `Arc<AppState>`，`take_routers()` 取出路由。使用 `stop_accepting()` 停止接收工作，最后等待 `shutdown().await?`。`InfrastructureBuilder` 与 `ApplicationBuilder` 都提供 `provide`、`provide_managed` 和 `provide_store`，详见[嵌入与迁移](embedding.zh-CN.md)。
+
 ### `rinfra_plugins::run(opts: RunOptions)`
 
 框架一站式入口。解析 CLI 参数、加载配置、构建插件、启动所有 listener。
@@ -63,13 +67,18 @@ Application::builder()
     .config_path("config/custom.yaml")
     .plugin(Box::new(MyPlugin))
     .http_router("main", |state| router)
+    .map_http_router("main", |r| r.layer(layer))
     .tcp_handler("tcp", handler)
     .http_middleware(Arc::new(MyMiddleware))
     .tcp_middleware(Arc::new(MyTcpMiddleware))
     .byte_transform(Arc::new(MyTransform))
-    .build().await?
+    .build()?
     .run().await?;
 ```
+
+`Application` 需要 `runtime`，HTTP 路由需要 `http-server`。`RunOptions` 同样支持 `map_http_router`。多个 HTTP 监听器下，插件使用 `ctx.add_router_for("internal", router)` 指定目标。
+
+`Application::run_until(stop)` 接收一个 `Future<Output = ()>` 作为关闭信号。可使用 `app.run_until(token.cancelled()).await?` 让宿主控制退出并等待异步清理。
 
 ---
 
@@ -91,6 +100,10 @@ pub struct AppState {
 | `cache()` | `Option<&Arc<dyn Cache>>` | cache.* |
 | `store()` | `Option<&Arc<dyn Store>>` | store.* |
 | `db()` | `Option<&Arc<dyn DbConnection>>` | store.* |
+| `db_named(name)` | `Option<&Arc<dyn DbConnection>>` | store.* |
+| `cache_named(name)` | `Option<&Arc<dyn Cache>>` | cache.* |
+| `ratelimiter_named(name)` | `Option<&Arc<dyn RateLimiter>>` | ratelimit.* |
+| `get_named::<T>(name)` | `Option<&T>` | PluginContext |
 | `stores()` | `Option<&StoreRegistry>` | store.* |
 | `message_bus()` | `Option<&Arc<dyn MessageBus>>` | mq.* |
 | `ratelimiter()` | `Option<&Arc<dyn RateLimiter>>` | ratelimit.* |
@@ -106,7 +119,7 @@ pub struct AppState {
 | `codecs()` | `Option<&CodecRegistry>` | codec.* |
 | `node_registry()` | `Option<&Arc<dyn NodeRegistry>>` | cluster（Main **与** Worker 均可用） |
 | `node_status_writer()` | `Option<&Arc<dyn NodeStatusWriter>>` | cluster（`embedded` 下仅 Main；`etcd` 下每个节点都有） |
-| `cluster_backend()` | `Option<&Arc<dyn ClusterBackendReporter>>` | cluster（仅 `etcd` 后端注册；缺失即代表 `embedded`） |
+| `cluster_backend()` | `Option<&Arc<dyn ClusterBackendReporter>>` | etcd 或外部插件提供，external 缺少报告器时管理端按不健康处理 |
 | `health_checkers()` | `Option<&HealthCheckerRegistry>` | 自动 |
 | `uptime_secs()` | `u64` | — |
 
@@ -133,6 +146,7 @@ let exists: bool = state.has::<MyType>();
 #[async_trait]
 pub trait Plugin: Send + Sync + 'static {
     fn manifest(&self) -> &PluginManifest;
+    fn validate(&self, config: &RinfraConfig) -> Result<(), AppError> { Ok(()) }
     async fn build(&self, ctx: &mut PluginContext) -> Result<(), AppError>;
     async fn shutdown(&self) -> Result<(), AppError> { Ok(()) }
 }
@@ -146,6 +160,13 @@ pub trait Plugin: Send + Sync + 'static {
 ctx.config()                        // 读取配置
 ctx.set::<T>(value)                 // 注册任意组件
 ctx.get::<T>()                      // 读取已注册组件
+ctx.register_named("tenant", value)?
+ctx.get_named::<T>("tenant")
+ctx.register_db("analytics", db)?
+ctx.default_db_as::<PostgresStore>()
+ctx.bind_after_resolve(factory)
+ctx.register_cache("sessions", cache)?
+ctx.register_ratelimiter("upload", limiter)?
 ctx.set_cache(Arc<dyn Cache>)       // 注册缓存
 ctx.set_store(Arc<dyn Store>)       // 注册存储
 ctx.set_message_bus(Arc<dyn MessageBus>)
@@ -154,6 +175,8 @@ ctx.add_codec(Box<dyn Codec>)
 ctx.add_health_checker(Arc<dyn HealthCheckable>)
 ctx.add_shutdown_hook(|| async { Ok(()) })
 ```
+
+通过 `.plugin(...)` 追加插件，或用 `.replace_plugin(...)` 同名替换内置插件。参见[原生 SDK 与命名实例](plugins.zh-CN.md#原生-sdk-与命名实例)。
 
 ### `HealthCheckable` trait
 
@@ -239,6 +262,8 @@ pub trait ByteTransform: Send + Sync + 'static {
 
 ## 数据存储
 
+`GenericRepository` 和实体查询接口归属 `repository` 功能。`PostgresStore`、`MysqlStore`、`SqliteStore` 均支持 `from_pool`、`from_owned_pool` 和 `pool().await`。
+
 ### `Store` trait
 
 ```rust
@@ -254,11 +279,22 @@ pub trait Store: Send + Sync + 'static {
 
 ```rust
 #[async_trait]
-pub trait DbConnection: Send + Sync + 'static {
+pub trait DbConnection: Store {
+    fn dialect(&self) -> SqlDialect { SqlDialect::Postgres }
+    async fn executor(&self) -> Result<Box<dyn DbExecutor>, AppError>;
+    async fn begin(&self) -> Result<Box<dyn Transaction>, AppError>;
+    async fn query_returning(&self, sql: &str, params: &[DbValue]) -> Result<Vec<DbRow>, AppError> {
+        let tx = self.begin().await?;
+        let rows = tx.query(sql, params).await;
+        tx.finish(rows).await
+    }
+}
+
+#[async_trait]
+pub trait DbExecutor: Send + Sync {
     async fn execute(&self, sql: &str, params: &[DbValue]) -> Result<u64, AppError>;
     async fn query(&self, sql: &str, params: &[DbValue]) -> Result<Vec<DbRow>, AppError>;
     async fn query_one(&self, sql: &str, params: &[DbValue]) -> Result<Option<DbRow>, AppError>;
-    async fn begin(&self) -> Result<Box<dyn Transaction>, AppError>;
 }
 ```
 
@@ -357,17 +393,29 @@ pub struct HttpResponse {
 ```rust
 #[async_trait]
 pub trait DistributedLock: Send + Sync + 'static {
-    async fn try_acquire(&self, key: &str, ttl: Duration) -> Result<Option<LockHandle>, AppError>;
-    async fn acquire(&self, key: &str, ttl: Duration) -> Result<LockHandle, AppError>;
-    async fn release(&self, handle: &LockHandle) -> Result<(), AppError>;
-    async fn extend(&self, handle: &LockHandle, ttl: Duration) -> Result<(), AppError>;
+    fn lock_name(&self) -> &str;
+    fn supports_cluster(&self) -> bool {
+        false
+    }
+    async fn try_acquire(&self, key: &str, ttl_secs: u64) -> Result<Option<LockHandle>, AppError>;
+    async fn acquire(
+        &self,
+        key: &str,
+        ttl_secs: u64,
+        wait_timeout_secs: u64,
+    ) -> Result<LockHandle, AppError>;
+    async fn release(&self, handle: &LockHandle) -> Result<bool, AppError>;
+    async fn extend(&self, handle: &LockHandle, ttl_secs: u64) -> Result<bool, AppError>;
 }
 
 pub struct LockHandle {
     pub key: String,
     pub token: String,
+    pub acquired_at_ms: u64,
 }
 ```
+
+内置定时器只在锁的 `supports_cluster()` 返回 `true` 时接受集群任务。自定义锁应确保不同进程通过同一个后端协调后，再覆写该方法并返回 `true`。
 
 ---
 
@@ -378,28 +426,31 @@ pub struct LockHandle {
 ```rust
 #[async_trait]
 pub trait TimerEngine: Send + Sync + 'static {
-    fn name(&self) -> &str;
-    async fn schedule(&self, task: TimerTask, handler: Arc<dyn TimerHandler>) -> Result<String, AppError>;
-    async fn cancel(&self, task_id: &str) -> Result<(), AppError>;
+    fn engine_name(&self) -> &str;
+    async fn schedule(&self, task: TimerTask, handler: Arc<dyn TimerHandler>) -> Result<(), AppError>;
+    async fn cancel(&self, task_id: &str) -> Result<bool, AppError>;
     async fn list_tasks(&self) -> Vec<TimerTaskInfo>;
-    async fn shutdown(&self);
+    async fn shutdown(&self) -> Result<(), AppError>;
 }
 ```
 
 ### `TimerTask`
 
 ```rust
-TimerTask::new("name", TimerSchedule::interval(Duration::from_secs(60)), handler)
-    .scope(TimerScope::Node)       // 或 TimerScope::Cluster
-    .lock_ttl(30)                  // 集群锁 TTL（秒）
+let task = TimerTask::new("report", TimerSchedule::Interval { secs: 60 }, vec![])
+    .cluster_id("billing.report")
+    .lock_ttl(300);
 ```
+
+默认使用 `TimerScope::Node`。调用 `.scope(TimerScope::Cluster)` 时使用任务名作为跨节点 ID，或用 `.cluster_id(...)` 同时指定集群模式和稳定 ID。
 
 ### `TimerSchedule`
 
 ```rust
-TimerSchedule::delay(Duration)           // 延迟一次
-TimerSchedule::interval(Duration)        // 重复间隔
-TimerSchedule::cron("0 */5 * * * *")     // Cron 表达式
+TimerSchedule::Delay { secs: 10 }
+TimerSchedule::Interval { secs: 60 }
+TimerSchedule::Cron { expr: "0 */5 * * * *".into() }
+TimerSchedule::Once { at_unix_ms: 1_900_000_000_000 }
 ```
 
 ---
@@ -622,7 +673,7 @@ pub trait NodeStatusWriter: Send + Sync + 'static {
 ```rust
 #[async_trait]
 pub trait ServiceRegistrar: NodeStatusWriter {
-    /// 注册或覆盖一个节点，返回的句柄中 `liveness_token` 为 etcd 租约 ID
+    /// 注册或覆盖一个节点，返回的句柄中 `liveness_token` 为初始 etcd 租约 ID
     /// （`embedded` 后端恒为 `0`）。
     async fn register(&self, node: &NodeInfo) -> Result<RegistrationHandle, AppError>;
 
@@ -632,6 +683,23 @@ pub trait ServiceRegistrar: NodeStatusWriter {
 
     /// 移除节点。目标不存在不算错误。
     async fn deregister(&self, node_id: &str) -> Result<(), AppError>;
+
+    async fn on_connection_lost(&self, node_id: &str) -> Result<(), AppError> {
+        self.deregister(node_id).await
+    }
+
+    async fn set_registration_status(&self, handle: &RegistrationHandle, status: NodeStatus)
+        -> Result<(), AppError> {
+        self.set_node_status(&handle.node_id, status).await
+    }
+
+    async fn deregister_registration(&self, handle: &RegistrationHandle) -> Result<(), AppError> {
+        self.deregister(&handle.node_id).await
+    }
+
+    async fn on_registration_lost(&self, handle: &RegistrationHandle) -> Result<(), AppError> {
+        self.on_connection_lost(&handle.node_id).await
+    }
 }
 ```
 

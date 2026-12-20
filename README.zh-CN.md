@@ -2,7 +2,7 @@
 
 **模块化、插件化的 Rust 后端基础设施框架。**
 
-提供开箱即用的 HTTP/TCP/WebSocket/gRPC 服务、30+ 内置插件、集群管理和 Admin 控制台。通过 YAML 配置声明式启用所有能力，无需改代码。
+现有服务可通过 [Infrastructure](docs/embedding.zh-CN.md) 复用自己的连接池、HTTP 服务和日志系统。新服务可用 `Application` 统一启动监听器和插件，或通过 `run` 接入 CLI。
 
 [**English**](README.md)
 
@@ -17,10 +17,10 @@
 | **网络协议** | HTTP / TCP / WebSocket / gRPC / tRPC | Axum, Tonic |
 | **HTTP 中间件** | CORS, Auth, 限流, 超时, RequestId, 审计, i18n, OTel | 声明式配置 |
 | **TCP 中间件** | 审计, 自定义 | 编程注入 |
-| **数据库** | SQL 存储 + ORM (Repository 模式) | PostgreSQL, MySQL, SQLite |
+| **数据库** | SQLx 原生连接池、通用 SQL、可选 Repository | PostgreSQL, MySQL, SQLite |
 | **缓存** | 单级 / 多级 | Memory (Moka), Redis, L1+L2 |
 | **消息队列** | 发布/订阅 + 消费组 | InMemory, NATS, Redis Streams |
-| **限流** | 令牌桶 / 滑动窗口 | Memory, Redis |
+| **限流** | 令牌桶 / 固定窗口 | Memory, Redis |
 | **加密** | AES-256-GCM + Key 轮换 | Env / File / Rotating Provider |
 | **分布式锁** | try_acquire / acquire / extend | Memory, Redis (SET NX PX) |
 | **HTTP 客户端** | 超时 + 重试 + 熔断器 | Reqwest |
@@ -28,9 +28,9 @@
 | **文件存储** | CRUD + 元数据 | 本地文件系统 |
 | **审计日志** | 自动 HTTP/TCP 审计 | JSON Lines 文件 |
 | **国际化** | 多语言翻译 + HTTP 错误自动翻译 | YAML 文件 |
-| **脚本引擎** | WASM 沙箱 / Python / JavaScript | Wasmtime, 子进程 |
+| **脚本引擎** | Python / JavaScript，WASM 需自定义插件 | 子进程 |
 | **可观测性** | 日志 + Metrics + Tracing | Tracing, Prometheus, OTLP |
-| **健康检查** | /healthz + /readyz (动态探针) | 自动聚合 |
+| **健康检查** | /health + /healthz + /readyz (动态探针) | 自动聚合 |
 | **配置热更新** | 文件变更检测 + 审计通知 | 文件轮询 |
 | **集群** | Master/Worker 模式, 节点注册 | TCP |
 | **Admin 面板** | 系统信息, 插件管理, 集群状态 | Vue 3 + Axum |
@@ -144,19 +144,15 @@ docker compose --profile cluster up -d
 
 ## Feature Flags
 
-| Feature | 启用能力 |
-|---------|---------|
-| `mysql` | MySQL Store |
-| `sqlite` | SQLite Store |
-| `nats` | NATS JetStream MQ |
-| `redis-mq` | Redis Streams MQ |
-| `telemetry` | OpenTelemetry Tracing |
-| `cluster-etcd` | etcd 服务发现后端（`plugins.cluster.backend: etcd`） |
+默认组合保留 CLI、运行时、HTTP/TCP、内嵌集群、日志、脚本和 Repository。已有应用只用 PostgreSQL 时，可按下面的方式引入。
 
 ```toml
 [dependencies]
-rinfra-plugins = { path = "rinfra-plugins", features = ["mysql", "telemetry"] }
+rinfra-core = { path = "rinfra-core", default-features = false }
+rinfra-plugins = { path = "rinfra-plugins", default-features = false, features = ["postgres"] }
 ```
+
+参见[嵌入与迁移](docs/embedding.zh-CN.md)和[完整功能表](docs/plugins.zh-CN.md#cargo-features)。
 
 ## 文档
 

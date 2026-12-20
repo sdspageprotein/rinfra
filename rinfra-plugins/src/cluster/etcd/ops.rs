@@ -14,10 +14,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use etcd_client::{
-    Certificate, Client, ConnectOptions, EventType, GetOptions, Identity, PutOptions, TlsOptions,
-    WatchOptions,
+    Certificate, Client, Compare, CompareOp, ConnectOptions, EventType, GetOptions, Identity,
+    PutOptions, TlsOptions, Txn, TxnOp, WatchOptions,
 };
 use futures_util::Stream;
+use rinfra_core::cluster::NodeStatus;
 use rinfra_core::config::{EtcdClusterConfig, EtcdTlsConfig};
 use rinfra_core::error::{AppError, ErrorCode};
 use tracing::{debug, info};
@@ -85,6 +86,22 @@ impl EtcdTarget {
     }
 }
 
+/// Registration may replace an existing key. Automatic recovery never may.
+#[derive(Clone, Copy)]
+pub(crate) enum NodeGuard<'a> {
+    Replace,
+    Absent,
+    Current(&'a EtcdEntry),
+}
+
+/// Every node write must either honor the observed operator intent or
+/// atomically update that intent together with the leased entry.
+#[derive(Clone, Copy)]
+pub(crate) enum DesiredStatus<'a> {
+    Observed(&'a str, Option<&'a str>),
+    Set(&'a str, NodeStatus),
+}
+
 /// Operations the etcd registry needs from etcd.
 #[async_trait]
 pub(crate) trait EtcdOps: Send + Sync + 'static {
@@ -100,9 +117,14 @@ pub(crate) trait EtcdOps: Send + Sync + 'static {
 
     async fn revoke(&self, lease_id: i64) -> Result<(), AppError>;
 
-    /// Writes `value` at `key`, tying its lifetime to `lease_id`.
-    async fn put_with_lease(&self, key: &str, value: &str, lease_id: i64)
-        -> Result<(), AppError>;
+    async fn write_node(
+        &self,
+        key: &str,
+        value: &str,
+        lease_id: i64,
+        guard: NodeGuard<'_>,
+        desired: DesiredStatus<'_>,
+    ) -> Result<bool, AppError>;
 
     async fn delete(&self, key: &str) -> Result<(), AppError>;
 
@@ -310,23 +332,45 @@ impl EtcdOps for EtcdClientOps {
         .await
     }
 
-    async fn put_with_lease(
+    async fn write_node(
         &self,
         key: &str,
         value: &str,
         lease_id: i64,
-    ) -> Result<(), AppError> {
-        let key = key.to_string();
-        let value = value.to_string();
-        self.call(Some(lease_id), move |mut client| {
-            let key = key.clone();
-            let value = value.clone();
-            async move {
-                client
-                    .put(key, value, Some(PutOptions::new().with_lease(lease_id)))
-                    .await
-                    .map(|_| ())
+        guard: NodeGuard<'_>,
+        desired: DesiredStatus<'_>,
+    ) -> Result<bool, AppError> {
+        let mut conditions = match guard {
+            NodeGuard::Replace => Vec::new(),
+            NodeGuard::Absent => vec![Compare::version(key, CompareOp::Equal, 0)],
+            NodeGuard::Current(entry) => vec![
+                Compare::lease(key, CompareOp::Equal, entry.lease_id),
+                Compare::value(key, CompareOp::Equal, entry.value.as_str()),
+            ],
+        };
+        let mut writes = vec![TxnOp::put(
+            key,
+            value,
+            Some(PutOptions::new().with_lease(lease_id)),
+        )];
+        match desired {
+            DesiredStatus::Observed(path, None) => {
+                conditions.push(Compare::version(path, CompareOp::Equal, 0));
             }
+            DesiredStatus::Observed(path, Some(status)) => {
+                conditions.push(Compare::value(path, CompareOp::Equal, status));
+            }
+            DesiredStatus::Set(path, NodeStatus::Online) => {
+                writes.push(TxnOp::delete(path, None));
+            }
+            DesiredStatus::Set(path, status) => {
+                writes.push(TxnOp::put(path, status.as_str(), None));
+            }
+        }
+        let txn = Txn::new().when(conditions).and_then(writes);
+        self.call(Some(lease_id), move |mut client| {
+            let txn = txn.clone();
+            async move { client.txn(txn).await.map(|resp| resp.succeeded()) }
         })
         .await
     }
@@ -707,6 +751,24 @@ mod fake {
                 .map(|(v, _)| v.clone())
         }
 
+        // Test fixture for entries written by a separate registry.
+        pub(crate) async fn put_with_lease(
+            &self,
+            key: &str,
+            value: &str,
+            lease_id: i64,
+        ) -> Result<(), AppError> {
+            self.write_node(
+                key,
+                value,
+                lease_id,
+                NodeGuard::Replace,
+                DesiredStatus::Observed("/test/unused", None),
+            )
+            .await
+            .map(|_| ())
+        }
+
         /// Records the call and returns the injected failure, if any.
         fn enter(&self, op: &'static str) -> Result<(), AppError> {
             let mut state = self.state.lock().unwrap();
@@ -752,15 +814,28 @@ mod fake {
             Ok(())
         }
 
-        async fn put_with_lease(
+        async fn write_node(
             &self,
             key: &str,
             value: &str,
             lease_id: i64,
-        ) -> Result<(), AppError> {
-            self.enter("put_with_lease")?;
+            guard: NodeGuard<'_>,
+            desired: DesiredStatus<'_>,
+        ) -> Result<bool, AppError> {
+            self.enter("write_node")?;
             {
                 let mut state = self.state.lock().unwrap();
+                let current = state.entries.get(key);
+                let matches = match guard {
+                    NodeGuard::Replace => true,
+                    NodeGuard::Absent => current.is_none(),
+                    NodeGuard::Current(entry) => {
+                        current.is_some_and(|(v, id)| v == &entry.value && *id == entry.lease_id)
+                    }
+                };
+                if !matches {
+                    return Ok(false);
+                }
                 if !state.live_leases.contains(&lease_id) {
                     return Err(classify_etcd_error(
                         "requested lease not found",
@@ -768,16 +843,31 @@ mod fake {
                         Some(lease_id),
                     ));
                 }
+                match desired {
+                    DesiredStatus::Observed(path, expected) => {
+                        if state.entries.get(path).map(|(v, _)| v.as_str()) != expected {
+                            return Ok(false);
+                        }
+                    }
+                    DesiredStatus::Set(path, NodeStatus::Online) => {
+                        state.entries.remove(path);
+                    }
+                    DesiredStatus::Set(path, status) => {
+                        state
+                            .entries
+                            .insert(path.to_owned(), (status.as_str().to_owned(), 0));
+                    }
+                }
                 state.revision += 1;
                 state
                     .entries
-                    .insert(key.to_string(), (value.to_string(), lease_id));
+                    .insert(key.to_owned(), (value.to_owned(), lease_id));
             }
             let _ = self.watch_tx.send(WatchSignal::Events(vec![EtcdEvent::Put {
-                key: key.to_string(),
-                value: value.to_string(),
+                key: key.to_owned(),
+                value: value.to_owned(),
             }]));
-            Ok(())
+            Ok(true)
         }
 
         async fn delete(&self, key: &str) -> Result<(), AppError> {

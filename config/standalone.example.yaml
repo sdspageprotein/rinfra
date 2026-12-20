@@ -15,11 +15,10 @@
 #
 # Feature flags:
 #   Some plugins require Cargo features to be enabled at compile time.
-#   If a feature is disabled, the corresponding plugin config is still parsed
-#   but the plugin will not be loaded.
-#   Features: postgres, mysql, sqlite, redis, grpc, http-client, jwt-auth,
-#             metrics, telemetry, crypto, compress, timer, codec-msgpack,
-#             codec-protobuf, nats, redis-mq, memory-cache
+#   Disabled features still parse their configuration. Required services and
+#   explicit defaults need a matching provider at startup.
+#   Use Infrastructure for embedded plugins without a managed server.
+#   For Cargo features and host-owned SDKs see docs/embedding.md.
 # =============================================================================
 
 # ─── Application ─────────────────────────────────────────────────────────────
@@ -90,6 +89,7 @@ plugins:
 
             rate_limit:
               enabled: false              # Enable HTTP rate limiting middleware
+              fail_open: false            # Allow requests during limiter failures if true
               key_strategy: "ip"          # Rate limit key: "ip" (per client IP)
 
           # ── WebSocket Options ──
@@ -117,7 +117,7 @@ plugins:
       #   bind: "0.0.0.0:9090"
 
       # ── tRPC Listener Example ──
-      # Lightweight TCP-based RPC protocol (built-in, no extra features needed).
+      # Lightweight TCP-based RPC protocol (tcp-server feature).
       # - name: "internal-trpc"
       #   protocol: "trpc"
       #   bind: "0.0.0.0:9300"
@@ -141,7 +141,8 @@ plugins:
                                   # Offline before eviction; 0 evicts immediately
     # drain_wait_secs: 10         # Worker only: seconds to stay Draining before deregistering
                                   # on shutdown; 0 skips draining
-    # backend: "embedded"         # Discovery backend: embedded (default) | etcd
+    # backend: "embedded"         # Discovery backend: embedded (default) | etcd | external
+                                  # external requires a NodeRegistry provided by a plugin.
                                   # Only meaningful when mode=cluster. etcd requires building
                                   # with --features cluster-etcd; see config/main.example.yaml
                                   # and config/worker.example.yaml for the etcd.* block.
@@ -149,9 +150,9 @@ plugins:
   # ─────────────────────────────────────────────────────────────────────────
   # Database Store                [feature: postgres / mysql / sqlite]
   # ─────────────────────────────────────────────────────────────────────────
-  # Only one store backend can be active at a time. If multiple are enabled,
-  # the last one wins (postgres → mysql → sqlite in plugin order).
+  # Multiple databases without a default are available only by name.
   store:
+    # default: postgres           # postgres | mysql | sqlite | custom name
     postgres:                                              # [feature: postgres]
       enabled: false              # Enable PostgreSQL store
       required: false             # If true, startup fails when connection fails
@@ -180,26 +181,29 @@ plugins:
   # Cache                         [feature: memory-cache / redis]
   # ─────────────────────────────────────────────────────────────────────────
   cache:
+    # default: memory             # Auto order is multilevel, redis, memory
     memory:                                                # [feature: memory-cache]
       enabled: true               # Enable in-memory cache (moka)
       max_capacity: 10000         # Max number of cache entries
       ttl_secs: 300               # Default TTL in seconds
 
     redis:                                                 # [feature: redis]
-      enabled: false              # Enable Redis cache
+      enabled: false              # Memory and Redis can be used independently
+      namespace: ""               # Set a dedicated name for root-only flush. Empty keeps legacy keys.
       required: false             # If true, startup fails when connection fails
       url: "redis://127.0.0.1:6379"   # Redis connection URL
 
     multilevel:                           # [feature: memory-cache + redis]
       enabled: false              # Enable multilevel cache (L1=memory, L2=redis)
+      isolated_l1: false          # true gives multilevel its own private L1
       l1_max_capacity: 10000      # L1 (memory) max entries
       l1_ttl_secs: 60             # L1 TTL (should be shorter than L2 / redis TTL)
 
   # ─────────────────────────────────────────────────────────────────────────
   # Rate Limiting                                         (always available)
   # ─────────────────────────────────────────────────────────────────────────
-  # Token bucket algorithm. Only one backend active at a time.
   ratelimit:
+    # default: memory             # Auto order is redis, memory
     memory:
       enabled: false              # Enable in-memory rate limiter
       requests_per_second: 100    # Token refill rate per second
@@ -213,7 +217,8 @@ plugins:
       url: "redis://127.0.0.1:6379"
       requests_per_second: 100
       burst_size: 200
-      window_secs: 1              # Sliding window size in seconds
+      algorithm: fixed_window     # fixed_window | token_bucket
+      window_secs: 1              # Window size or minimum bucket retention
 
   # ─────────────────────────────────────────────────────────────────────────
   # Cryptography                  [feature: crypto for AES-GCM]
@@ -233,7 +238,7 @@ plugins:
       path: ""                    # Path to the key file
 
   # ─────────────────────────────────────────────────────────────────────────
-  # Message Queue                 [feature: nats / redis-mq]
+  # Message Queue                 [feature: nats / redis-streams / redis-mq]
   # ─────────────────────────────────────────────────────────────────────────
   mq:
     backend: "memory"             # Backend: memory | nats | redis_streams | none
@@ -244,6 +249,9 @@ plugins:
     # nats:                                                # [feature: nats]
     #   url: "nats://localhost:4222"       # NATS server URL
     #   stream_name: "rinfra"             # JetStream stream name
+    #   subject_prefix: "rinfra"          # Empty requires create_stream=false
+    #   create_stream: true               # false uses an existing stream
+    #   create_consumer: true             # false requires a matching pull consumer
     #   consumer_group: "rinfra-workers"  # Consumer group name
     #   max_reconnects: null              # Max reconnect attempts (null = unlimited)
     #   connect_timeout_secs: 5           # Connection timeout
@@ -254,6 +262,7 @@ plugins:
     #   consumer_name: ""                 # Consumer name (auto: hostname or UUID)
     #   max_len: null                     # Max stream length (null = unlimited)
     #   block_ms: 2000                    # XREADGROUP block timeout (ms)
+    #   claim_idle_ms: 60000              # Redis 6.2+, set above normal processing + queue time
     #   batch_size: 10                    # Messages to read per batch
 
   # ─────────────────────────────────────────────────────────────────────────
@@ -261,7 +270,7 @@ plugins:
   # ─────────────────────────────────────────────────────────────────────────
   script:
     wasm:
-      enabled: false              # Enable WASM script engine
+      enabled: false              # Requires a custom WASM implementation
       timeout_secs: 30            # Execution timeout per script call
       fuel_limit: 1000000         # WASM fuel (instruction) limit
 
@@ -298,6 +307,9 @@ plugins:
   # ─────────────────────────────────────────────────────────────────────────
   http_client:
     enabled: false                # Enable built-in HTTP client
+    # Set circuit_breaker to null to turn off per-origin circuit breaking.
+    circuit_breaker: {failure_threshold: 5, success_threshold: 2, open_duration_secs: 30}
+    max_response_bytes: 16777216  # Buffered response limit in bytes, 0 disables
     timeout_secs: 30              # Default request timeout
     user_agent: "rinfra/0.1.0"   # User-Agent header value
     max_retries: 0                # Number of retries on failure (0 = no retry)
@@ -317,7 +329,7 @@ plugins:
   # Config Hot-Reload                                     (always available)
   # ─────────────────────────────────────────────────────────────────────────
   config_watch:
-    enabled: false                # Enable config file hot-reload watcher
+    enabled: false                # Notify handlers of validated config changes
     poll_interval_secs: 5         # File change polling interval
 
   # ─────────────────────────────────────────────────────────────────────────
@@ -350,7 +362,11 @@ plugins:
   # Exposes /healthz (liveness) and /readyz (readiness) endpoints.
   # Readiness checks all registered health checkers (store, cache, mq, etc.)
   health:
-    enabled: true                 # Enable health check endpoints
+    enabled: true                 # false releases all three paths
+    path: /health
+    liveness_path: /healthz
+    readiness_path: /readyz
+    listeners: []                 # All HTTP listeners, or restrict to e.g. [internal]
 
   # ─────────────────────────────────────────────────────────────────────────
   # OpenTelemetry                 [feature: telemetry]

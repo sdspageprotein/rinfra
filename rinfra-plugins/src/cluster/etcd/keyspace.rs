@@ -43,6 +43,14 @@ pub(crate) fn node_key(namespace: &str, node_id: &str) -> String {
     format!("{}{node_id}", nodes_prefix(namespace))
 }
 
+/// Operator intent survives lease loss and stays outside discovery watches.
+pub(crate) fn desired_status_key(namespace: &str, node_id: &str) -> String {
+    format!(
+        "{}/desired-status/{node_id}",
+        normalize_namespace(namespace)
+    )
+}
+
 /// Extracts the `node_id` from a key, or `None` when the key does not belong to
 /// `prefix`.
 ///

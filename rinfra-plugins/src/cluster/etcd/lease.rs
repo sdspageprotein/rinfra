@@ -10,12 +10,12 @@ use std::time::{Duration, Instant};
 
 use rinfra_core::cluster::{now_unix_ms, NodeInfo, NodeStatus, RegistrationHandle};
 use rinfra_core::error::{AppError, ErrorCode};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use super::keyspace::{decode_node, encode_node, node_key};
-use super::ops::EtcdOps;
+use super::keyspace::{decode_node, desired_status_key, encode_node, node_key};
+use super::ops::{DesiredStatus, EtcdOps, NodeGuard};
 use super::retry_delay;
 
 /// Floor for the keep-alive interval, so a misconfigured 1-second TTL cannot turn
@@ -30,6 +30,9 @@ const KEEP_ALIVE_DIVISOR: u64 = 3;
 
 /// A registration whose lease this process granted and must refresh.
 struct OwnedLease {
+    // Stable for one logical registration, even across lease recovery.
+    token: i64,
+    recovery: Arc<Mutex<()>>,
     lease_id: i64,
     info: NodeInfo,
     /// Monotonic instant of the last successful keep-alive, used to report how
@@ -60,53 +63,87 @@ impl LeaseCoordinator {
         Duration::from_secs(ttl / KEEP_ALIVE_DIVISOR).max(MIN_KEEP_ALIVE_INTERVAL)
     }
 
+    /// Keep the process's own status separate from operator intent. The
+    /// latter may change while this process is disconnected or suspended.
+    async fn publish(
+        &self,
+        info: &NodeInfo,
+        lease_id: i64,
+        guard: NodeGuard<'_>,
+    ) -> Result<bool, AppError> {
+        let key = node_key(&self.namespace, &info.id);
+        let path = desired_status_key(&self.namespace, &info.id);
+        let desired = self.ops.get(&path).await?;
+        let expected = desired.as_ref().map(|entry| entry.value.as_str());
+        let mut visible = info.clone();
+        if let Some(raw) = expected {
+            visible.status = NodeStatus::parse(raw)?;
+            if matches!(guard, NodeGuard::Current(_))
+                && info.status == NodeStatus::Online
+                && visible.status != NodeStatus::Online
+            {
+                return Err(AppError::new(
+                    ErrorCode::ClusterNodeStatusInvalid,
+                    "an operator must clear the node status override before it can go online",
+                ));
+            }
+        }
+        self.ops
+            .write_node(
+                &key,
+                &encode_node(&visible)?,
+                lease_id,
+                guard,
+                DesiredStatus::Observed(&path, expected),
+            )
+            .await
+    }
+
     /// Grants a lease and writes the node entry under it.
     ///
     /// Re-registering an id replaces the previous entry and revokes the previous
     /// lease, so a re-register cannot leave a second copy of the node alive until
     /// the old lease happens to expire.
-    pub(crate) async fn register(
-        &self,
-        node: &NodeInfo,
-    ) -> Result<RegistrationHandle, AppError> {
-        let previous = self.owned.write().await.remove(&node.id);
-
+    pub(crate) async fn register(&self, node: &NodeInfo) -> Result<RegistrationHandle, AppError> {
         let lease_id = self.ops.grant_lease(self.lease_ttl_secs).await?;
         let mut info = node.clone();
         info.last_seen_unix_ms = now_unix_ms();
 
-        let key = node_key(&self.namespace, &node.id);
-        if let Err(e) = self
-            .ops
-            .put_with_lease(&key, &encode_node(&info)?, lease_id)
-            .await
-        {
-            // The lease is useless without its entry; leaving it behind would
-            // hold a slot in etcd until the TTL elapsed.
-            let _ = self.ops.revoke(lease_id).await;
-            return Err(e);
+        match self.publish(&info, lease_id, NodeGuard::Replace).await {
+            Ok(true) => {}
+            result => {
+                let _ = self.ops.revoke(lease_id).await;
+                return Err(result.err().unwrap_or_else(|| {
+                    AppError::new(
+                        ErrorCode::ClusterNodeStatusInvalid,
+                        "operator status changed during node registration",
+                    )
+                }));
+            }
         }
 
+        // Keep the current connection's lease tracked if its replacement fails.
+        let previous = self.owned.write().await.insert(
+            node.id.clone(),
+            OwnedLease {
+                token: lease_id,
+                recovery: Arc::default(),
+                lease_id,
+                info,
+                last_keep_alive: Instant::now(),
+            },
+        );
         if let Some(previous) = previous
             && previous.lease_id != lease_id
         {
             let _ = self.ops.revoke(previous.lease_id).await;
         }
 
-        self.owned.write().await.insert(
-            node.id.clone(),
-            OwnedLease {
-                lease_id,
-                info,
-                last_keep_alive: Instant::now(),
-            },
-        );
-
         info!(
             node_id = %node.id,
             lease_id,
             lease_ttl_secs = self.lease_ttl_secs,
-            key = %key,
+            key = %node_key(&self.namespace, &node.id),
             "node registered in etcd"
         );
         Ok(RegistrationHandle {
@@ -115,26 +152,27 @@ impl LeaseCoordinator {
         })
     }
 
-    /// Refreshes one registration's lease, re-registering if etcd already
-    /// reclaimed it.
-    ///
-    /// The current lease is looked up by `node_id` rather than taken from
-    /// `handle.liveness_token`: a re-registration replaces the lease id, and a
-    /// caller holding the old handle would otherwise keep refreshing a lease that
-    /// no longer backs its entry.
+    fn superseded(node_id: &str) -> AppError {
+        AppError::new(
+            ErrorCode::ClusterNodeNotFound,
+            format!("registration for node {node_id} is absent or has been superseded"),
+        )
+    }
+
+    /// The handle identifies the registration, whose physical lease may change.
     pub(crate) async fn keep_alive(&self, handle: &RegistrationHandle) -> Result<(), AppError> {
         let node_id = handle.node_id.as_str();
-        let (lease_id, last_keep_alive) = {
+        let (lease_id, last_keep_alive, recovery) = {
             let owned = self.owned.read().await;
-            match owned.get(node_id) {
-                Some(entry) => (entry.lease_id, entry.last_keep_alive),
-                None => {
-                    return Err(AppError::new(
-                        ErrorCode::ClusterNodeNotFound,
-                        format!("node {node_id} holds no etcd lease in this process"),
-                    ))
-                }
-            }
+            let entry = owned
+                .get(node_id)
+                .filter(|entry| entry.token == handle.liveness_token)
+                .ok_or_else(|| Self::superseded(node_id))?;
+            (
+                entry.lease_id,
+                entry.last_keep_alive,
+                entry.recovery.clone(),
+            )
         };
 
         match self.ops.keep_alive(lease_id).await {
@@ -147,7 +185,9 @@ impl LeaseCoordinator {
                 // lease TTL; this timestamp records the last registration or
                 // status write.
                 let mut owned = self.owned.write().await;
-                if let Some(entry) = owned.get_mut(node_id) {
+                if let Some(entry) = owned.get_mut(node_id)
+                    && entry.lease_id == lease_id
+                {
                     entry.last_keep_alive = Instant::now();
                     entry.info.last_seen_unix_ms = now_unix_ms();
                 }
@@ -162,26 +202,65 @@ impl LeaseCoordinator {
                     error_code = %e.code,
                     "etcd lease expired; re-registering node"
                 );
-                let info = {
-                    let owned = self.owned.read().await;
-                    owned.get(node_id).map(|entry| entry.info.clone())
-                };
-                match info {
-                    Some(info) => {
-                        let handle = self.register(&info).await?;
-                        info!(
-                            node_id = %node_id,
-                            previous_lease_id = lease_id,
-                            lease_id = handle.liveness_token,
-                            "node re-registered in etcd after lease expiry"
-                        );
-                        Ok(())
-                    }
-                    None => Err(e),
-                }
+                // A TCP pong and the background loop can detect expiry together.
+                let _guard = recovery.lock().await;
+                self.recover(handle, lease_id).await
             }
             Err(e) => Err(e),
         }
+    }
+
+    async fn recover(&self, handle: &RegistrationHandle, expired: i64) -> Result<(), AppError> {
+        let id = handle.node_id.as_str();
+        let mut info = {
+            let owned = self.owned.read().await;
+            let entry = owned
+                .get(id)
+                .filter(|e| e.token == handle.liveness_token)
+                .ok_or_else(|| Self::superseded(id))?;
+            if entry.lease_id != expired {
+                return Ok(()); // Another refresh already recovered this handle.
+            }
+            entry.info.clone()
+        };
+        info.last_seen_unix_ms = now_unix_ms();
+        let fresh = self.ops.grant_lease(self.lease_ttl_secs).await?;
+        // Only an explicit registration may replace an existing key.
+        let result = self.publish(&info, fresh, NodeGuard::Absent).await;
+        {
+            let mut owned = self.owned.write().await;
+            if let Some(entry) = owned.get_mut(id)
+                && entry.lease_id == expired
+            {
+                match result {
+                    Ok(true) => {
+                        entry.lease_id = fresh;
+                        entry.info = info;
+                        entry.last_keep_alive = Instant::now();
+                        return Ok(());
+                    }
+                    Ok(false) => {
+                        owned.remove(id);
+                    }
+                    Err(_) => {} // Keep the expired record for retry.
+                }
+            }
+        }
+        // The registration was replaced or removed while the RPC was in flight.
+        let _ = self.ops.revoke(fresh).await;
+        Err(result.err().unwrap_or_else(|| Self::superseded(id)))
+    }
+
+    pub(crate) async fn registrations(&self) -> Vec<RegistrationHandle> {
+        self.owned
+            .read()
+            .await
+            .iter()
+            .map(|(id, entry)| RegistrationHandle {
+                node_id: id.clone(),
+                liveness_token: entry.token,
+            })
+            .collect()
     }
 
     /// Refreshes every owned registration, returning the first failure.
@@ -189,13 +268,8 @@ impl LeaseCoordinator {
     /// Returns the number of registrations refreshed so the caller can tell "all
     /// good" from "nothing to do".
     pub(crate) async fn keep_alive_all(&self) -> Result<usize, AppError> {
-        let node_ids: Vec<String> = self.owned.read().await.keys().cloned().collect();
         let mut refreshed = 0usize;
-        for node_id in node_ids {
-            let handle = RegistrationHandle {
-                node_id: node_id.clone(),
-                liveness_token: 0,
-            };
+        for handle in self.registrations().await {
             match self.keep_alive(&handle).await {
                 Ok(()) => refreshed += 1,
                 // Absent means the node deregistered between the snapshot and
@@ -218,6 +292,32 @@ impl LeaseCoordinator {
         node_id: &str,
         status: NodeStatus,
     ) -> Result<(), AppError> {
+        self.update_status(node_id, status, None).await
+    }
+
+    pub(crate) async fn set_owned_status(
+        &self,
+        handle: &RegistrationHandle,
+        status: NodeStatus,
+    ) -> Result<(), AppError> {
+        let lease = self
+            .owned
+            .read()
+            .await
+            .get(&handle.node_id)
+            .filter(|entry| entry.token == handle.liveness_token)
+            .map(|entry| entry.lease_id)
+            .ok_or_else(|| Self::superseded(&handle.node_id))?;
+        self.update_status(&handle.node_id, status, Some(lease))
+            .await
+    }
+
+    async fn update_status(
+        &self,
+        node_id: &str,
+        status: NodeStatus,
+        required_lease: Option<i64>,
+    ) -> Result<(), AppError> {
         let key = node_key(&self.namespace, node_id);
         let entry = self.ops.get(&key).await?.ok_or_else(|| {
             AppError::new(
@@ -226,18 +326,40 @@ impl LeaseCoordinator {
             )
         })?;
 
+        if required_lease.is_some_and(|id| id != entry.lease_id) {
+            return Err(Self::superseded(node_id));
+        }
         let mut info = decode_node(&entry.key, &entry.value)?;
         let from = info.status;
         info.status = status;
         info.last_seen_unix_ms = now_unix_ms();
 
-        // Reusing the existing lease id is what keeps the entry ephemeral. A put
-        // without it would detach the lease and leave a permanent key behind.
-        self.ops
-            .put_with_lease(&key, &encode_node(&info)?, entry.lease_id)
-            .await?;
+        // Operator actions persist independently of the liveness lease.
+        // Automatic draining and connection-owned updates must never pin
+        // a future replacement to Draining.
+        let guard = NodeGuard::Current(&entry);
+        let updated = if required_lease.is_some() {
+            self.publish(&info, entry.lease_id, guard).await?
+        } else {
+            let path = desired_status_key(&self.namespace, node_id);
+            self.ops
+                .write_node(
+                    &key,
+                    &encode_node(&info)?,
+                    entry.lease_id,
+                    guard,
+                    DesiredStatus::Set(&path, status),
+                )
+                .await?
+        };
+        if !updated {
+            return Err(Self::superseded(node_id));
+        }
 
-        if let Some(owned) = self.owned.write().await.get_mut(node_id) {
+        if required_lease.is_some()
+            && let Some(owned) = self.owned.write().await.get_mut(node_id)
+            && owned.lease_id == entry.lease_id
+        {
             owned.info = info;
         }
 
@@ -248,6 +370,20 @@ impl LeaseCoordinator {
             lease_id = entry.lease_id,
             "node status updated in etcd"
         );
+        Ok(())
+    }
+
+    /// Automatic cleanup never falls back to deleting a key by node ID.
+    pub(crate) async fn release(&self, handle: &RegistrationHandle) -> Result<(), AppError> {
+        let mut owned = self.owned.write().await;
+        if owned
+            .get(&handle.node_id)
+            .is_some_and(|e| e.token == handle.liveness_token)
+        {
+            let entry = owned.remove(&handle.node_id).expect("checked under lock");
+            drop(owned);
+            self.ops.revoke(entry.lease_id).await?;
+        }
         Ok(())
     }
 
@@ -396,18 +532,17 @@ mod tests {
         assert_eq!(handle.node_id, "w1");
         assert!(handle.liveness_token > 0, "etcd lease id must be recorded");
         assert!(ops.contains_key("/rinfra/nodes/w1"));
-        assert_eq!(ops.lease_of("/rinfra/nodes/w1"), Some(handle.liveness_token));
+        assert_eq!(
+            ops.lease_of("/rinfra/nodes/w1"),
+            Some(handle.liveness_token)
+        );
         assert!(ops.lease_is_live(handle.liveness_token));
     }
 
     #[tokio::test]
     async fn test_register_failure_revokes_the_orphaned_lease() {
         let ops = Arc::new(FakeEtcdOps::new());
-        ops.fail_next(
-            "put_with_lease",
-            ErrorCode::ClusterEtcdUnreachable,
-            "etcd down",
-        );
+        ops.fail_next("write_node", ErrorCode::ClusterEtcdUnreachable, "etcd down");
         let coordinator = coordinator(ops.clone());
 
         let err = coordinator.register(&node("w1")).await.unwrap_err();
@@ -415,6 +550,20 @@ mod tests {
         assert_eq!(err.code, ErrorCode::ClusterEtcdUnreachable);
         assert_eq!(ops.call_count("revoke"), 1, "lease must not be leaked");
         assert!(!ops.contains_key("/rinfra/nodes/w1"));
+    }
+
+    #[tokio::test]
+    async fn failed_reconnect_keeps_original_lease() {
+        let ops = Arc::new(FakeEtcdOps::new());
+        let coordinator = coordinator(ops.clone());
+        let first = coordinator.register(&node("w1")).await.unwrap();
+        ops.fail_next("write_node", ErrorCode::ClusterEtcdUnreachable, "etcd down");
+        assert!(coordinator.register(&node("w1")).await.is_err());
+        coordinator.keep_alive(&first).await.unwrap();
+        assert_eq!(
+            coordinator.lease_id_of("w1").await,
+            Some(first.liveness_token)
+        );
     }
 
     #[tokio::test]
@@ -479,6 +628,145 @@ mod tests {
         assert_ne!(new_lease, handle.liveness_token, "a fresh lease is granted");
         assert!(ops.contains_key("/rinfra/nodes/w1"), "entry is rewritten");
         assert_eq!(ops.lease_of("/rinfra/nodes/w1"), Some(new_lease));
+    }
+
+    #[tokio::test]
+    async fn foreign_replacement_survives_drain_recovery_and_repeated_cleanup() {
+        let ops = Arc::new(FakeEtcdOps::new());
+        let old = coordinator(ops.clone());
+        let new = coordinator(ops.clone());
+        let original = old.register(&node("w1")).await.unwrap();
+        let key = "/rinfra/nodes/w1";
+        let snapshot = ops.get(key).await.unwrap().unwrap();
+        let successor = new.register(&node("w1")).await.unwrap();
+
+        // Even a writer which read before the handoff must lose the race.
+        assert!(
+            !ops.write_node(
+                key,
+                "stale",
+                original.liveness_token,
+                NodeGuard::Current(&snapshot),
+                DesiredStatus::Set("/rinfra/desired-status/w1", NodeStatus::Draining),
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            old.set_owned_status(&original, NodeStatus::Draining)
+                .await
+                .is_err()
+        );
+        ops.expire_lease(original.liveness_token);
+        assert!(old.keep_alive(&original).await.is_err());
+        assert!(old.registrations().await.is_empty());
+        old.release(&original).await.unwrap();
+        old.release(&original).await.unwrap();
+        assert_eq!(ops.lease_of(key), Some(successor.liveness_token));
+        assert!(ops.value_of(key).unwrap().contains("Online"));
+        assert_eq!(ops.call_count("delete"), 0);
+    }
+
+    #[tokio::test]
+    async fn registration_handle_survives_recovery_but_not_explicit_replacement() {
+        let ops = Arc::new(FakeEtcdOps::new());
+        let owner = coordinator(ops.clone());
+        let original = owner.register(&node("w1")).await.unwrap();
+        ops.expire_lease(original.liveness_token);
+        let (a, b) = tokio::join!(owner.keep_alive(&original), owner.keep_alive(&original));
+        a.unwrap();
+        b.unwrap();
+        owner
+            .set_owned_status(&original, NodeStatus::Draining)
+            .await
+            .unwrap();
+        let successor = owner.register(&node("w1")).await.unwrap();
+        assert!(owner.keep_alive(&original).await.is_err());
+        assert!(
+            owner
+                .set_owned_status(&original, NodeStatus::Offline)
+                .await
+                .is_err()
+        );
+        owner.release(&original).await.unwrap();
+        assert_eq!(
+            ops.lease_of("/rinfra/nodes/w1"),
+            Some(successor.liveness_token)
+        );
+        owner.release(&successor).await.unwrap();
+        assert!(!ops.contains_key("/rinfra/nodes/w1"));
+    }
+
+    #[tokio::test]
+    async fn remote_operator_status_survives_lease_loss_until_cleared() {
+        let ops = Arc::new(FakeEtcdOps::new());
+        let owner = coordinator(ops.clone());
+        let operator = coordinator(ops.clone());
+        let key = "/rinfra/nodes/w1";
+        let path = "/rinfra/desired-status/w1";
+        let visible = || {
+            decode_node(key, &ops.value_of(key).unwrap())
+                .unwrap()
+                .status
+        };
+        let handle = owner.register(&node("w1")).await.unwrap();
+        for status in [NodeStatus::Draining, NodeStatus::Offline] {
+            operator.set_status("w1", status).await.unwrap();
+            assert_eq!(ops.lease_of(path), Some(0));
+            ops.expire_lease(owner.lease_id_of("w1").await.unwrap());
+            owner.keep_alive(&handle).await.unwrap();
+            assert_eq!(visible(), status);
+            assert!(
+                owner
+                    .set_owned_status(&handle, NodeStatus::Online)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(visible(), status);
+        }
+        let next = owner.register(&node("w1")).await.unwrap();
+        assert_eq!(visible(), NodeStatus::Offline);
+        operator.set_status("w1", NodeStatus::Online).await.unwrap();
+        assert!(!ops.contains_key(path));
+        ops.expire_lease(next.liveness_token);
+        owner.keep_alive(&next).await.unwrap();
+        assert_eq!(visible(), NodeStatus::Online);
+        owner
+            .set_owned_status(&next, NodeStatus::Draining)
+            .await
+            .unwrap();
+        assert!(!ops.contains_key(path));
+        owner.release(&next).await.unwrap();
+        owner.register(&node("w1")).await.unwrap();
+        assert_eq!(visible(), NodeStatus::Online);
+    }
+
+    #[tokio::test]
+    async fn stale_registration_cannot_ignore_a_concurrent_operator_change() {
+        let ops = Arc::new(FakeEtcdOps::new());
+        let owner = coordinator(ops.clone());
+        let handle = owner.register(&node("w1")).await.unwrap();
+        owner.set_status("w1", NodeStatus::Draining).await.unwrap();
+        let key = "/rinfra/nodes/w1";
+        assert!(
+            !ops.write_node(
+                key,
+                "stale",
+                handle.liveness_token,
+                NodeGuard::Replace,
+                DesiredStatus::Observed("/rinfra/desired-status/w1", None),
+            )
+            .await
+            .unwrap()
+        );
+        assert!(ops.value_of(key).unwrap().contains("Draining"));
+        ops.fail_next("write_node", ErrorCode::ClusterEtcdUnreachable, "offline");
+        assert!(owner.set_status("w1", NodeStatus::Online).await.is_err());
+        assert!(ops.value_of(key).unwrap().contains("Draining"));
+        assert_eq!(
+            ops.value_of("/rinfra/desired-status/w1").as_deref(),
+            Some("Draining")
+        );
     }
 
     #[tokio::test]

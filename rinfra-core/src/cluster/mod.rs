@@ -44,6 +44,8 @@ pub enum ClusterBackend {
     #[default]
     Embedded,
     Etcd,
+    /// A plugin supplies discovery and owns any registration or heartbeats.
+    External,
 }
 
 impl ClusterBackend {
@@ -51,6 +53,7 @@ impl ClusterBackend {
         match self {
             Self::Embedded => "embedded",
             Self::Etcd => "etcd",
+            Self::External => "external",
         }
     }
 
@@ -63,9 +66,10 @@ impl ClusterBackend {
         match raw.trim().to_ascii_lowercase().as_str() {
             "embedded" => Ok(Self::Embedded),
             "etcd" => Ok(Self::Etcd),
+            "external" => Ok(Self::External),
             _ => Err(AppError::new(
                 ErrorCode::ClusterBackendUnsupported,
-                format!("expected one of embedded|etcd, got {raw}"),
+                format!("expected one of embedded|etcd|external, got {raw}"),
             )),
         }
     }
@@ -332,7 +336,7 @@ pub trait NodeStatusWriter: Send + Sync + 'static {
 /// Credential returned by [`ServiceRegistrar::register`] and passed back on every
 /// [`ServiceRegistrar::keep_alive`].
 ///
-/// `liveness_token` is backend-defined: the etcd backend stores its lease id
+/// `liveness_token` is backend-defined: the etcd backend stores its initial lease id
 /// there, the embedded backend leaves it 0. Keeping it opaque avoids giving core
 /// an etcd-shaped field that no other backend can populate meaningfully.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -376,6 +380,26 @@ pub trait ServiceRegistrar: NodeStatusWriter {
 
     /// Removes a node from the registry.
     async fn deregister(&self, node_id: &str) -> Result<(), AppError>;
+
+    /// A connection updating its own registration. Lease-aware backends can
+    /// reject stale handles while still allowing administrative updates by ID.
+    async fn set_registration_status(
+        &self,
+        handle: &RegistrationHandle,
+        status: NodeStatus,
+    ) -> Result<(), AppError> {
+        self.set_node_status(&handle.node_id, status).await
+    }
+
+    /// Explicit disconnect of this particular registration.
+    async fn deregister_registration(&self, handle: &RegistrationHandle) -> Result<(), AppError> {
+        self.deregister(&handle.node_id).await
+    }
+
+    /// Transport loss of this particular registration.
+    async fn on_registration_lost(&self, handle: &RegistrationHandle) -> Result<(), AppError> {
+        self.on_connection_lost(&handle.node_id).await
+    }
 
     /// Reports that the transport a registration arrived on is gone.
     ///
@@ -571,7 +595,11 @@ mod tests {
 
     #[test]
     fn test_node_status_roundtrip_as_str_then_parse() {
-        for status in [NodeStatus::Online, NodeStatus::Offline, NodeStatus::Draining] {
+        for status in [
+            NodeStatus::Online,
+            NodeStatus::Offline,
+            NodeStatus::Draining,
+        ] {
             assert_eq!(NodeStatus::parse(status.as_str()).unwrap(), status);
         }
     }
@@ -749,7 +777,9 @@ mod tests {
         let json = serde_json::to_string(&msg).unwrap();
         let parsed: ClusterMessage = serde_json::from_str(&json).unwrap();
         match parsed {
-            ClusterMessage::UpdateStatus { node_id, status, .. } => {
+            ClusterMessage::UpdateStatus {
+                node_id, status, ..
+            } => {
                 assert_eq!(node_id, "w1");
                 assert_eq!(status, NodeStatus::Draining);
             }
@@ -783,7 +813,10 @@ mod tests {
                 node("draining", NodeStatus::Draining, &[]),
             ],
         };
-        let found = registry.discover(&DiscoveryFilter::default()).await.unwrap();
+        let found = registry
+            .discover(&DiscoveryFilter::default())
+            .await
+            .unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, "online");
         // list_nodes() keeps the full set for observability.
@@ -850,7 +883,11 @@ mod tests {
 
     #[test]
     fn test_cluster_backend_roundtrip_as_str_then_parse() {
-        for backend in [ClusterBackend::Embedded, ClusterBackend::Etcd] {
+        for backend in [
+            ClusterBackend::Embedded,
+            ClusterBackend::Etcd,
+            ClusterBackend::External,
+        ] {
             assert_eq!(ClusterBackend::parse(backend.as_str()).unwrap(), backend);
         }
     }

@@ -1,74 +1,43 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::error::{AppError, ErrorCode};
-
 use super::DbConnection;
+use crate::error::{AppError, ErrorCode};
+use crate::instances::NamedInstances;
 
-/// Registry for managing multiple database connections (data sources).
-///
-/// Supports a default connection and named connections for multi-database setups.
-pub struct StoreRegistry {
-    stores: HashMap<String, Arc<dyn DbConnection>>,
-    default_name: String,
-}
+/// Named databases shared by the plugin context and AppState.
+pub type StoreRegistry = NamedInstances<Arc<dyn DbConnection>>;
 
 impl StoreRegistry {
-    pub fn new() -> Self {
-        Self {
-            stores: HashMap::new(),
-            default_name: "default".to_string(),
-        }
-    }
-
-    /// Register a named database connection.
+    /// Legacy registration replaces a matching name and defaults to the first store.
     pub fn register(&mut self, name: &str, db: Arc<dyn DbConnection>) {
-        if self.stores.is_empty() {
-            self.default_name = name.to_string();
+        if self.is_empty() {
+            self.default_name = Some(name.to_owned());
         }
-        self.stores.insert(name.to_string(), db);
+        self.entries.insert(name.to_owned(), db);
     }
 
-    /// Get a connection by name.
-    pub fn get(&self, name: &str) -> Option<&Arc<dyn DbConnection>> {
-        self.stores.get(name)
-    }
-
-    /// Get the default connection.
     pub fn default(&self) -> Option<&Arc<dyn DbConnection>> {
-        self.stores.get(&self.default_name)
+        self.get(self.default_name.as_deref()?)
     }
 
-    /// Set which connection is the default.
+    pub(crate) fn typed_default<'a, T: DbConnection>(
+        &self,
+        instances: &'a NamedInstances<Arc<T>>,
+    ) -> Option<&'a Arc<T>> {
+        let typed = instances.get(self.default_name.as_deref()?)?;
+        let erased: Arc<dyn DbConnection> = typed.clone();
+        Arc::ptr_eq(self.default()?, &erased).then_some(typed)
+    }
+
     pub fn set_default(&mut self, name: &str) -> Result<(), AppError> {
-        if !self.stores.contains_key(name) {
+        if self.get(name).is_none() {
             return Err(AppError::new(
                 ErrorCode::StoreConnectionFailed,
                 format!("store '{name}' not found in registry"),
             ));
         }
-        self.default_name = name.to_string();
+        self.default_name = Some(name.to_owned());
         Ok(())
-    }
-
-    /// List all registered connection names.
-    pub fn list_names(&self) -> Vec<&str> {
-        self.stores.keys().map(|s| s.as_str()).collect()
-    }
-
-    /// Number of registered connections.
-    pub fn len(&self) -> usize {
-        self.stores.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.stores.is_empty()
-    }
-}
-
-impl Default for StoreRegistry {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

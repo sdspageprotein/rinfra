@@ -48,8 +48,7 @@ class RegistryClient:
         self._reader: Optional[asyncio.StreamReader] = None
         self._writer: Optional[asyncio.StreamWriter] = None
         self._incoming: "asyncio.Queue[Any]" = asyncio.Queue()
-        self._reader_task: Optional[asyncio.Task] = None
-        self._ping_task: Optional[asyncio.Task] = None
+        self._unanswered_pings = 0
         self._main_task: Optional[asyncio.Task] = None
         self._reconnect_delay = 3.0
 
@@ -69,14 +68,14 @@ class RegistryClient:
     async def stop(self) -> None:
         self._running = False
         self._state = ConnectionState.STOPPING
-        await self._send_deregister()
-        await self._close_stream()
-        if self._reader_task:
-            self._reader_task.cancel()
-        if self._ping_task:
-            self._ping_task.cancel()
+        try:
+            await asyncio.wait_for(self._send_deregister(), 2.0)
+        except (OSError, asyncio.TimeoutError):
+            pass  # Best effort when the peer is already unreachable.
         if self._main_task:
             self._main_task.cancel()
+            await asyncio.gather(self._main_task, return_exceptions=True)
+            self._main_task = None
         self._state = ConnectionState.DISCONNECTED
 
     async def list_nodes(self) -> List[dict[str, Any]]:
@@ -88,56 +87,74 @@ class RegistryClient:
     async def _run_loop(self) -> None:
         while self._running and not self._auth_failed:
             try:
-                await self._connect_and_register()
+                await asyncio.wait_for(self._connect_and_register(), self._config.register_timeout_secs)
                 self._state = ConnectionState.CONNECTED
                 self._reconnect_delay = 3.0
-                self._ping_task = asyncio.create_task(self._ping_loop())
-                await self._reader_task
+                self._unanswered_pings = 0
+                ping = asyncio.create_task(self._ping_loop())
+                try:
+                    await self._reader_loop()
+                finally:
+                    ping.cancel()
+                    await asyncio.gather(ping, return_exceptions=True)
             except Exception:
                 if self._auth_failed or not self._running:
                     break
                 self._state = ConnectionState.RECONNECTING
+            finally:
+                await self._close_stream()
+            if self._running:
                 jitter = self._reconnect_delay * (0.1 + random.random() * 0.1)
                 await asyncio.sleep(min(30.0, self._reconnect_delay + jitter))
                 self._reconnect_delay = min(30.0, self._reconnect_delay * 2)
-            finally:
-                if self._ping_task:
-                    self._ping_task.cancel()
-                    self._ping_task = None
-                await self._close_stream()
         self._state = ConnectionState.DISCONNECTED
 
     async def _connect_and_register(self) -> None:
         host, port = self._parse_host_port(self._config.main_address)
         self._state = ConnectionState.CONNECTING
         self._reader, self._writer = await asyncio.open_connection(host, port)
-        self._reader_task = asyncio.create_task(self._reader_loop())
-
+        self._incoming = asyncio.Queue()
         self._state = ConnectionState.REGISTERING
         await self._send_message(self._register_message())
-        ack = await self._wait_variant("RegisterAck", self._config.register_timeout_secs)
+        msg = await self._read_frame()
+        if not isinstance(msg, dict) or "RegisterAck" not in msg:
+            raise RuntimeError("expected RegisterAck")
+        ack = msg["RegisterAck"]
         if not ack.get("success", False):
             self._auth_failed = True
             raise RuntimeError(f"register failed: {ack.get('error', 'unknown')}")
 
-    async def _reader_loop(self) -> None:
+    async def _read_frame(self) -> Any:
         assert self._reader is not None
+        header = await self._reader.readexactly(4)
+        frame_len = int.from_bytes(header, byteorder="big", signed=False)
+        if frame_len > 8 * 1024 * 1024:
+            raise ValueError("registry response exceeds 8 MiB")
+        return json.loads(await self._reader.readexactly(frame_len))
+
+    async def _reader_loop(self) -> None:
         while self._running:
-            header = await self._reader.readexactly(4)
-            frame_len = int.from_bytes(header, byteorder="big", signed=False)
-            payload = await self._reader.readexactly(frame_len)
-            msg = json.loads(payload.decode("utf-8"))
+            msg = await self._read_frame()
+            self._unanswered_pings = 0
             if msg == "Ping":
                 await self._send_message("Pong")
-                continue
-            if msg == "Pong":
-                continue
-            await self._incoming.put(msg)
+            elif msg != "Pong":
+                await self._incoming.put(msg)
 
     async def _ping_loop(self) -> None:
+        interval = self._config.ping_interval_secs
         while self._running and self._state == ConnectionState.CONNECTED:
-            await asyncio.sleep(self._config.ping_interval_secs)
-            await self._send_message("Ping")
+            await asyncio.sleep(interval)
+            if self._unanswered_pings >= 3:
+                break
+            self._unanswered_pings += 1
+            try:
+                await asyncio.wait_for(self._send_message("Ping"), interval)
+            except (OSError, asyncio.TimeoutError):
+                break
+        # Closing the stream wakes the reader that owns reconnect and cleanup.
+        if self._writer is not None:
+            self._writer.close()
 
     async def _send_message(self, msg: Any) -> None:
         writer = self._writer
@@ -163,15 +180,19 @@ class RegistryClient:
         self._writer = None
         if writer is not None:
             writer.close()
-            await writer.wait_closed()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
 
     async def _wait_variant(self, variant: str, timeout_secs: float) -> dict[str, Any]:
-        deadline = asyncio.get_event_loop().time() + timeout_secs
+        incoming = self._incoming
+        deadline = asyncio.get_running_loop().time() + timeout_secs
         while True:
             remain = deadline - asyncio.get_event_loop().time()
             if remain <= 0:
                 raise TimeoutError(f"timeout waiting variant {variant}")
-            msg = await asyncio.wait_for(self._incoming.get(), timeout=remain)
+            msg = await asyncio.wait_for(incoming.get(), timeout=remain)
             if isinstance(msg, dict) and variant in msg:
                 return msg[variant]
 

@@ -155,6 +155,10 @@ impl EtcdRegistry {
         self.leases.owned_node_ids().await
     }
 
+    pub(crate) async fn registrations(&self) -> Vec<RegistrationHandle> {
+        self.leases.registrations().await
+    }
+
     /// Revokes every lease this process owns.
     ///
     /// Used on graceful shutdown so peers see the node disappear immediately
@@ -162,10 +166,10 @@ impl EtcdRegistry {
     /// do not stop the remaining revocations: shutdown must not stall on an etcd
     /// that is already gone.
     pub async fn revoke_all(&self) {
-        for node_id in self.leases.owned_node_ids().await {
-            if let Err(e) = self.leases.deregister(&node_id).await {
+        for handle in self.registrations().await {
+            if let Err(e) = self.leases.release(&handle).await {
                 warn!(
-                    node_id = %node_id,
+                    node_id = %handle.node_id,
                     error_code = %e.code,
                     error = %e.message,
                     "failed to revoke etcd lease during shutdown"
@@ -214,6 +218,34 @@ impl ServiceRegistrar for EtcdRegistry {
 
     async fn keep_alive(&self, handle: &RegistrationHandle) -> Result<(), AppError> {
         self.leases.keep_alive(handle).await
+    }
+
+    async fn set_registration_status(
+        &self,
+        handle: &RegistrationHandle,
+        status: NodeStatus,
+    ) -> Result<(), AppError> {
+        self.leases.set_owned_status(handle, status).await
+    }
+
+    async fn deregister_registration(&self, handle: &RegistrationHandle) -> Result<(), AppError> {
+        self.leases.release(handle).await
+    }
+
+    async fn on_registration_lost(&self, handle: &RegistrationHandle) -> Result<(), AppError> {
+        self.leases.release(handle).await
+    }
+
+    async fn on_connection_lost(&self, node_id: &str) -> Result<(), AppError> {
+        if let Some(handle) = self
+            .registrations()
+            .await
+            .into_iter()
+            .find(|h| h.node_id == node_id)
+        {
+            self.leases.release(&handle).await?;
+        }
+        Ok(())
     }
 
     async fn deregister(&self, node_id: &str) -> Result<(), AppError> {

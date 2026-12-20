@@ -8,11 +8,12 @@ use crate::cache::Cache;
 use crate::cluster::{ClusterBackendReporter, NodeRegistry, NodeStatusWriter};
 use crate::codec::CodecRegistry;
 use crate::config::RinfraConfig;
-use crate::crypto::Crypto;
 use crate::config::watch::ConfigWatcher;
+use crate::crypto::Crypto;
 use crate::file_store::FileStore;
 use crate::http_client::HttpClient;
 use crate::i18n::I18n;
+use crate::instances::NamedInstances;
 use crate::lock::DistributedLock;
 use crate::mq::MessageBus;
 use crate::plugin::HealthCheckable;
@@ -88,6 +89,28 @@ impl AppState {
         &mut self.extensions
     }
 
+    /// Look up a named instance by its exact registered Rust type.
+    pub fn get_named<T: Send + Sync + 'static>(&self, name: &str) -> Option<&T> {
+        self.get::<NamedInstances<T>>()?.get(name)
+    }
+
+    pub fn db_named(&self, name: &str) -> Option<&Arc<dyn DbConnection>> {
+        self.get_named(name)
+    }
+
+    /// Concrete handle for the resolved default, never another database of this type.
+    pub fn default_db_as<T: DbConnection>(&self) -> Option<&Arc<T>> {
+        self.stores()?.typed_default(self.get()?)
+    }
+
+    pub fn cache_named(&self, name: &str) -> Option<&Arc<dyn Cache>> {
+        self.get_named(name)
+    }
+
+    pub fn ratelimiter_named(&self, name: &str) -> Option<&Arc<dyn RateLimiter>> {
+        self.get_named(name)
+    }
+
     // --- well-known convenience accessors ---
 
     pub fn cache(&self) -> Option<&Arc<dyn Cache>> {
@@ -110,7 +133,7 @@ impl AppState {
         self.get::<Arc<dyn NodeRegistry>>()
     }
 
-    /// Present only on nodes owning the authoritative registry (the main node).
+    /// Present when the selected registry supports status changes.
     /// `None` means this process cannot apply status changes.
     pub fn node_status_writer(&self) -> Option<&Arc<dyn NodeStatusWriter>> {
         self.get::<Arc<dyn NodeStatusWriter>>()
@@ -118,9 +141,9 @@ impl AppState {
 
     /// Health of the discovery backend itself.
     ///
-    /// `None` under the embedded backend, which has no external dependency to
-    /// report on; callers should fall back to
-    /// [`ClusterBackendStatus::embedded()`].
+    /// Only the embedded backend can assume
+    /// [`ClusterBackendStatus::embedded()`](crate::cluster::ClusterBackendStatus::embedded)
+    /// when no reporter was installed. External providers may omit a reporter.
     pub fn cluster_backend(&self) -> Option<&Arc<dyn ClusterBackendReporter>> {
         self.get::<Arc<dyn ClusterBackendReporter>>()
     }
@@ -148,6 +171,15 @@ impl AppState {
 
     pub fn stores(&self) -> Option<&StoreRegistry> {
         self.get::<StoreRegistry>()
+    }
+
+    /// The configured engine, including engines registered by custom plugins.
+    pub fn timer(&self) -> Option<&Arc<dyn crate::TimerEngine>> {
+        let cfg = &self.config.plugins.timer;
+        if !cfg.enabled {
+            return None;
+        }
+        self.get::<crate::TimerEngineRegistry>()?.get(&cfg.engine)
     }
 
     pub fn file_store(&self) -> Option<&Arc<dyn FileStore>> {

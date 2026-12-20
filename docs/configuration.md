@@ -40,7 +40,7 @@ app:
 ```yaml
 runtime:
   shutdown:
-    grace_period_secs: 30       # Total graceful shutdown timeout (seconds)
+    grace_period_secs: 30       # Shared drain deadline for servers and discovery (seconds)
     component_timeout_secs: 10  # Per-component shutdown timeout (seconds)
 ```
 
@@ -93,6 +93,7 @@ plugins:
             rate_limit:
               enabled: false
               key_strategy: "ip"  # ip | header
+              fail_open: false    # Return 503 on limiter errors. Set true to allow requests.
           ws:                    # WebSocket settings
             enabled: false
             ping_interval_secs: 30
@@ -124,7 +125,7 @@ plugins:
     ping_interval_secs: 10     # Heartbeat interval (seconds)
     offline_ttl_secs: 60       # Main only: Offline retention before eviction (seconds)
     drain_wait_secs: 10        # Worker only: Draining duration before deregistering (seconds)
-    backend: embedded          # Discovery backend: embedded (default) | etcd
+    backend: embedded          # Discovery backend: embedded (default) | etcd | external
 ```
 
 | Field | Applies to | Default | Description |
@@ -133,12 +134,15 @@ plugins:
 | `drain_wait_secs` | worker | `10` | On shutdown, the worker reports status `Draining` to the main node, waits this long so peers stop routing new traffic to it while in-flight requests finish, and only then sends `Deregister`. `0` skips draining and deregisters immediately. |
 | `backend` | main, worker | `embedded` | Which discovery backend owns the node list. See below. Unknown values fail startup with `CLUSTER_BACKEND_UNSUPPORTED`. |
 
-Shutdown duration: enabling `drain_wait_secs` makes worker shutdown take that
-much longer. In container orchestration, set
-`terminationGracePeriodSeconds` greater than
-`drain_wait_secs + runtime.shutdown.grace_period_secs`, otherwise the
-platform sends `SIGKILL` while the node is still draining and the shutdown
-sequence never reaches `Deregister`.
+When a service listener uses port `0` (for example, `bind: "0.0.0.0:0"`), embedded workers and etcd nodes register the port assigned by the operating system. Each endpoint follows the order in `plugins.net.listeners`. The original configuration keeps port `0`.
+
+An embedded worker asks for a fresh node list after each registration. If the gateway stays silent for three consecutive heartbeat requests, the worker reconnects on the next heartbeat. It keeps the last snapshot until a new one arrives.
+
+For a given `node_id` on one TCP gateway, the last successful registration owns the node. Earlier connections can finish draining. Their heartbeats, status updates, deregistration and disconnects leave the new registration intact. Give concurrently serving replicas distinct IDs.
+
+During shutdown, `/readyz` returns 503. The runtime stops accepting requests and waits for HTTP, TCP, tRPC, gRPC and WebSocket work while deregistering the node. These share `runtime.shutdown.grace_period_secs`. At the deadline, the runtime cancels remaining server tasks and waits for HTTP connections, handlers, streaming responses and WebSocket callbacks to exit. The registry then drains background work before cleaning up plugins in reverse order. Each async drain or cleanup hook has its own `component_timeout_secs` budget. Keep `drain_wait_secs` shorter than the grace period and allow extra time for cleanup in the container's `terminationGracePeriodSeconds`. Plugins can manage background tasks through `add_stop_hook` and `add_drain_hook`.
+
+With `mode: cluster` and `backend: external`, a plugin supplies discovery through `ctx.set_node_registry(...)`. This mode needs no `cluster` feature or cluster socket. The provider owns registration, heartbeats and removal. A missing registry fails startup.
 
 #### plugins.cluster.etcd — etcd backend
 
@@ -184,6 +188,8 @@ plugins:
 | `tls.client_cert_path` / `tls.client_key_path` | `""` | Client certificate and key; set both to use mTLS. |
 | `tls.domain_name` | `""` | Overrides the domain name verified against the server certificate, for deployments that connect by IP. |
 
+Administrative `Draining` and `Offline` overrides live under `<namespace>/desired-status/<node_id>` independently of the liveness lease. Setting that node to `Online` deletes the override. If etcd RBAC currently grants access only to `nodes/`, grant registering nodes read access to `<namespace>/desired-status/` and nodes performing administrative changes read/write access to this prefix before upgrading.
+
 Fields whose meaning changes under `backend: etcd`:
 
 | Field | Behaviour in etcd mode |
@@ -216,6 +222,14 @@ places. Change `backend` on every node and roll-restart the cluster.
 
 ### plugins.store — Database
 
+Multiple stores can run together. A sole store becomes the default. With multiple stores, set `plugins.store.default: postgres` or use `state.db_named("postgres")` directly. Without a selection, `db()` and `store()` return `None` for multiple stores even when only one connects. Custom plugins can register more instances of the same driver.
+
+The store, cache and rate limiter `default` fields also accept names supplied by custom plugins. Startup fails if an explicit selection is unavailable after plugin initialization, including when an optional connection fails.
+
+Startup verifies enabled, required databases, Redis cache and Redis limiter instances and the selected message bus after plugin registration. A custom provider can register the requested name or supply `MessageBus` even when the built-in feature is absent. Static configuration validation cannot verify registrations.
+
+PostgreSQL, SQLite and MySQL repositories perform `create` and `update` in a transaction and roll back if row decoding or entity mapping fails. MySQL uses the same connection for `LAST_INSERT_ID()`. A lost commit response can still leave the outcome unknown. Make retries idempotent.
+
 ```yaml
 plugins:
   store:
@@ -235,6 +249,12 @@ plugins:
 
 ### plugins.cache — Cache
 
+Memory and Redis can run independently. Multilevel mode reuses them as L1 and L2 by default. Writes directly to one layer bypass the other. Set `plugins.cache.default` to select one. Otherwise the first available of multilevel, redis and memory wins. An optional Redis connection failure leaves redis and multilevel unregistered.
+
+Within a `MultilevelCache` instance, a concurrent read that started before a write, deletion or clear can still return its snapshot. It cannot repopulate L1 with that stale value. Coordinate separate processes and direct SDK writes independently.
+
+Admin flush targets the default cache. Clearing it requires a root admin token, read from RINFRA_ADMIN_TOKEN by the CLI. Redis only clears a dedicated namespace. Setting it changes the key prefix and leaves legacy keys untouched. Flush covers the target instance and shared L2. Other L1 instances expire independently.
+
 ```yaml
 plugins:
   cache:
@@ -244,13 +264,17 @@ plugins:
       ttl_secs: 300            # Default TTL (seconds)
     redis:
       enabled: false
+      namespace: ""
       url: "redis://127.0.0.1:6379"
       required: false
     multilevel:
-      enabled: false           # Requires both memory and redis enabled
+      enabled: false
+      isolated_l1: false
       l1_max_capacity: 10000
       l1_ttl_secs: 60
 ```
+
+`isolated_l1: true` creates a private L1, allowing `memory.enabled` to be false. Its limits come from `multilevel.l1_*` and the standalone memory cache retains its own settings. Both modes require `memory-cache` and `redis` features and an enabled Redis backend.
 
 ### plugins.mq — Message queue
 
@@ -263,13 +287,30 @@ plugins:
     nats:                      # requires feature = "nats"
       url: "nats://localhost:4222"
       stream_name: rinfra
+      subject_prefix: rinfra
+      create_stream: true
+      create_consumer: true
       consumer_group: rinfra-workers
-    redis_streams:             # requires feature = "redis-mq"
+      max_pending_acks: 4096
+      pending_ack_ttl_secs: 300
+    redis_streams:             # requires feature = "redis-streams" / "redis-mq"
+      batch_size: 10           # Maximum messages per on-demand batch per receiver
+      claim_idle_ms: 60000     # Redis 6.2+. Allow for queue and handler time. Consumers must tolerate redelivery.
       url: "redis://localhost:6379"
       group_name: rinfra-workers
 ```
 
+Publishing sets `Nats-Expected-Stream` to the configured `stream_name`, overriding any value forwarded from another message. The bus omits this internal header on delivery and returns `MqPublishFailed` if the SDK cannot parse application headers. JetStream rejects writes to a different stream.
+
+The durable pull consumer must use `AckPolicy::Explicit` and `headers_only: false`. With `All`, `None` or header-only delivery, `subscribe` returns `MqSubscribeFailed` before pulling any messages. Pull requests respect the consumer’s `max_batch`, `max_bytes` and `max_expires` limits. The adapter leaves the consumer configuration and cursor intact. Use the native SDK via `NatsBus::jetstream()` for header-only delivery or other acknowledgement policies.
+
+The default WorkQueue keeps `Message.id` in the form `stream:sequence`. Limits and Interest streams append `/consumer` to isolate acknowledgements for overlapping subscriptions. The ID stays stable on redelivery to the same consumer. Each bus retains up to `max_pending_acks` acknowledgement handles. New deliveries wait for capacity. Successful server confirmation releases a handle. Failed acknowledgements can be retried within `pending_ack_ttl_secs`. Unknown or expired IDs return an error. JetStream's `AckWait` controls redelivery independently.
+
+The default maps `events` to `rinfra.events`. Omit the final dot from `subject_prefix`. An empty prefix preserves the raw subject and requires `create_stream: false`. Disable either creation switch independently. A missing pre-provisioned stream fails startup. A missing or incompatible durable pull consumer fails subscription. Legacy names use `<consumer_group>-<topic>` with dots in the topic replaced by hyphens. The filter must match the full subject. For custom messaging set `backend: none` and call `ctx.set_message_bus(...)` in a plugin.
+
 ### plugins.ratelimit — Rate limiting
+
+Memory and Redis limiters can coexist. HTTP middleware uses `plugins.ratelimit.default` or the first available of Redis and memory. Use `ratelimiter_named()` to apply multiple limiters yourself. Fixed windows retain the existing Redis keys and use MULTI/EXEC for counting and expiration. Token buckets use separate keys, Redis server time and Lua. Switching algorithms starts a separate counter.
 
 ```yaml
 plugins:
@@ -285,7 +326,8 @@ plugins:
       url: "redis://127.0.0.1:6379"
       requests_per_second: 100
       burst_size: 200
-      window_secs: 1
+      algorithm: fixed_window  # fixed_window | token_bucket
+      window_secs: 1           # Window size or minimum bucket lifetime
 ```
 
 ### plugins.crypto — Cryptography
@@ -319,6 +361,12 @@ plugins:
 
 ### plugins.timer — Timer
 
+The built-in timer uses `engine: simple`. A plugin can register its engine by `engine_name()` in `TimerEngineRegistry` and publish it with `ctx.set(registry)`. `state.timer()` returns the configured engine. Enabled file storage and audit backends must also match the registered `store_name()` and `logger_name()`.
+
+The built-in timer checks for a shared lock when scheduling a cluster task, even in `standalone` mode. Use the same Redis database and key prefix on every instance. Custom shared locks must return `true` from `DistributedLock::supports_cluster()`, which defaults to `false`. A missing or local lock causes `schedule` to return `TimerInvalidSchedule`. Node tasks work without a lock.
+
+The task name is the default cluster ID. Set a stable ID with `.cluster_id(...)`. Cluster intervals align to Unix time boundaries. Cron and Once use scheduled timestamps. Delay deduplicates by task ID. Claims last for `lock_ttl` (300 seconds by default), even after handler failure or a node crash. Size this window for execution and peer delays. Keep handlers idempotent. Reusing an ID on one engine cancels the previous task.
+
 ```yaml
 plugins:
   timer:
@@ -345,13 +393,21 @@ plugins:
 plugins:
   http_client:
     enabled: false
+    circuit_breaker: {failure_threshold: 5, success_threshold: 2, open_duration_secs: 30}
     timeout_secs: 30
     user_agent: "rinfra/0.1.0"
     max_retries: 0             # Automatic retry count
+    max_response_bytes: 16777216  # 0 removes the limit, responses are still buffered
     retry_delay_ms: 500        # Retry interval (milliseconds)
 ```
 
-### plugins.config_watch — Hot config reload
+POST and PATCH retries require a nonempty Idempotency-Key and upstream deduplication.
+
+The built-in HTTP client isolates breakers per origin. Override individual thresholds or set `circuit_breaker: null` to disable the breaker. The host controls policy when calling the raw `reqwest::Client`.
+
+### plugins.config_watch — Configuration change notifications
+
+The watcher applies environment overrides and validates configuration before notifying registered handlers. Restart the process to apply changes to databases, listeners and authentication.
 
 ```yaml
 plugins:
@@ -395,8 +451,14 @@ plugins:
 ```yaml
 plugins:
   health:
-    enabled: true              # Exposes /healthz and /readyz
+    enabled: true
+    path: /health
+    liveness_path: /healthz
+    readiness_path: /readyz
+    listeners: []
 ```
+
+An empty list selects all HTTP listeners. Use `listeners: [internal]` to restrict probes. `enabled: false` frees all three paths. Enabled paths must be distinct and selected listeners must exist and use HTTP. Update authentication exclusions and deployment probes when changing paths.
 
 ### plugins.telemetry — OpenTelemetry
 
@@ -425,6 +487,8 @@ plugins:
 ```
 
 ### plugins.script — Script engine
+
+Built-in Python and JavaScript require `script`. WASM requires a custom implementation.
 
 ```yaml
 plugins:
@@ -524,13 +588,4 @@ written for a newer build still boots.
 
 ## Feature Flags
 
-Some plugins require the corresponding Cargo feature to be enabled:
-
-| Feature | Enabled capability |
-|---------|-------------------|
-| `mysql` | MySQL Store |
-| `sqlite` | SQLite Store |
-| `nats` | NATS JetStream MQ |
-| `redis-mq` | Redis Streams MQ |
-| `telemetry` | OpenTelemetry tracing |
-| `cluster-etcd` | etcd service-discovery backend (`plugins.cluster.backend: etcd`) |
+See the [feature table](plugins.md#cargo-features) and [embedding guide](embedding.md). Configuration controls plugins available in the build. A replacement plugin validates its own implementation settings. `Infrastructure` skips application listener and cluster validation.

@@ -10,7 +10,6 @@ import (
 	"math/rand"
 	"net"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -49,18 +48,26 @@ type Client struct {
 	cfg Config
 	reg Registration
 
-	state atomic.Value
+	mu     sync.Mutex
+	state  ConnectionState
+	run    *clientRun
+	active *session
+}
 
-	mu            sync.Mutex
-	conn          net.Conn
-	running       bool
-	authFailed    bool
-	readerDone    chan struct{}
-	reconnectDone chan struct{}
-	pingDone      chan struct{}
-	pongCh        chan struct{}
-	nodeListCh    chan []json.RawMessage
-	reconnectWait time.Duration
+type clientRun struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+// Replies and cancellation belong to one socket. A replacement connection
+// must never satisfy a request made on its predecessor.
+type session struct {
+	net.Conn
+	done     chan struct{}
+	pong     chan struct{}
+	listSlot chan struct{}
+	nodes    chan []json.RawMessage
 }
 
 func NewClient(cfg Config, reg Registration) (*Client, error) {
@@ -74,306 +81,274 @@ func NewClient(cfg Config, reg Registration) (*Client, error) {
 	if _, ok := reg.Metadata["meta.schema"]; !ok {
 		reg.Metadata["meta.schema"] = "rinfra.meta.v1"
 	}
-
-	c := &Client{
-		cfg:           cfg,
-		reg:           reg,
-		readerDone:    make(chan struct{}),
-		reconnectDone: make(chan struct{}),
-		pingDone:      make(chan struct{}),
-		pongCh:        make(chan struct{}, 1),
-		nodeListCh:    make(chan []json.RawMessage, 1),
-		reconnectWait: cfg.InitialReconnect,
-	}
-	c.state.Store(StateDisconnected)
-	return c, nil
+	return &Client{cfg: cfg, reg: reg, state: StateDisconnected}, nil
 }
 
 func (c *Client) State() ConnectionState {
-	v := c.state.Load()
-	if v == nil {
-		return StateDisconnected
-	}
-	return v.(ConnectionState)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.state
 }
 
 func (c *Client) Start(ctx context.Context) error {
 	c.mu.Lock()
-	if c.running {
+	if c.run != nil {
 		c.mu.Unlock()
 		return nil
 	}
-	c.running = true
-	c.authFailed = false
-	c.reconnectWait = c.cfg.InitialReconnect
-	c.readerDone = make(chan struct{})
-	c.reconnectDone = make(chan struct{})
-	c.pingDone = make(chan struct{})
+	lifetime, cancel := context.WithCancel(context.Background())
+	run := &clientRun{ctx: lifetime, cancel: cancel, done: make(chan struct{})}
+	c.run = run
+	c.state = StateConnecting
 	c.mu.Unlock()
 
-	if err := c.connectAndRegister(ctx, true); err != nil {
-		c.mu.Lock()
-		c.running = false
-		c.mu.Unlock()
+	s, err := c.connectAndRegister(ctx, run)
+	if err != nil {
+		c.finish(run)
 		return err
 	}
-
-	go c.reconnectLoop()
+	go c.maintain(run, s)
 	return nil
 }
 
-func (c *Client) Stop(ctx context.Context) error {
-	c.setState(StateStopping)
-
+func (c *Client) finish(run *clientRun) {
+	run.cancel()
 	c.mu.Lock()
-	if !c.running {
+	defer c.mu.Unlock()
+	c.run = nil
+	c.state = StateDisconnected
+	close(run.done)
+}
+
+func (c *Client) Stop(ctx context.Context) error {
+	c.mu.Lock()
+	run := c.run
+	if run == nil {
 		c.mu.Unlock()
-		c.setState(StateDisconnected)
 		return nil
 	}
-	c.running = false
-	conn := c.conn
-	c.conn = nil
-	pingDone := c.pingDone
-	readerDone := c.readerDone
-	reconnectDone := c.reconnectDone
+	var active *session
+	if c.state != StateStopping {
+		c.state = StateStopping
+		run.cancel()
+		active = c.active
+	}
 	c.mu.Unlock()
 
-	select {
-	case <-pingDone:
-	default:
-		close(pingDone)
-	}
-
-	if conn != nil {
-		_ = c.writeDeregister(conn)
-		_ = conn.Close()
-	}
-
-	waitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	wait, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	for {
-		select {
-		case <-readerDone:
-			readerDone = nil
-		default:
-		}
-		select {
-		case <-reconnectDone:
-			reconnectDone = nil
-		default:
-		}
-		if readerDone == nil && reconnectDone == nil {
-			c.setState(StateDisconnected)
-			return nil
-		}
-		select {
-		case <-waitCtx.Done():
-			c.setState(StateDisconnected)
-			return nil
-		case <-time.After(20 * time.Millisecond):
-		}
+	if active != nil {
+		// A stalled peer must not block shutdown in the best-effort write.
+		stopClose := context.AfterFunc(wait, func() { active.Close() })
+		_ = c.writeDeregister(active)
+		stopClose()
+		active.Close()
 	}
+	select {
+	case <-run.done:
+	case <-wait.Done():
+	}
+	return nil
 }
 
 func (c *Client) ListNodes(ctx context.Context) ([]json.RawMessage, error) {
-	conn, err := c.activeConn()
-	if err != nil {
-		return nil, err
+	c.mu.Lock()
+	s := c.active
+	connected := c.state == StateConnected
+	c.mu.Unlock()
+	if !connected || s == nil {
+		return nil, errors.New("registry client is not connected")
 	}
-	if err := c.writeFrame(conn, "ListNodes"); err != nil {
-		return nil, err
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
 	}
-
+	// V1 has no request IDs. Allow just one outstanding lookup per socket.
 	select {
-	case nodes := <-c.nodeListCh:
-		return nodes, nil
+	case s.listSlot <- struct{}{}:
+	case <-s.done:
+		return nil, net.ErrClosed
 	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		<-s.listSlot
+		return nil, err
+	}
+	if err := c.writeFrame(s, "ListNodes"); err != nil {
+		s.Close()
+		<-s.listSlot
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	select {
+	case nodes := <-s.nodes:
+		<-s.listSlot
+		return nodes, nil
+	case <-s.done:
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, net.ErrClosed
+	case <-ctx.Done():
+		// Keep heartbeats running. Give a late response a bounded window
+		// to arrive before letting another caller use this socket.
+		go func() {
+			select {
+			case <-s.nodes:
+			case <-s.done:
+			case <-time.After(5 * time.Second):
+			}
+			<-s.listSlot
+		}()
 		return nil, ctx.Err()
 	}
 }
 
-func (c *Client) reconnectLoop() {
-	defer close(c.reconnectDone)
+// The reader owns socket teardown. Other goroutines only close the socket to
+// wake it up, including when a heartbeat and Stop happen concurrently.
+func (c *Client) maintain(run *clientRun, s *session) {
+	defer c.finish(run)
 	for {
+		go c.pingLoop(s)
+		c.readLoop(s)
+		s.Close()
+		close(s.done)
 		c.mu.Lock()
-		running := c.running
-		authFailed := c.authFailed
-		wait := c.reconnectWait
-		c.mu.Unlock()
-
-		if !running || authFailed {
+		c.active = nil
+		if run.ctx.Err() != nil {
+			c.mu.Unlock()
 			return
 		}
-
-		if c.State() != StateConnected {
-			c.setState(StateReconnecting)
-			jitter := time.Duration(rand.Float64()*0.1*float64(wait)) + time.Duration(rand.Float64()*0.1*float64(wait))
-			time.Sleep(wait + jitter)
-			ctx, cancel := context.WithTimeout(context.Background(), c.cfg.RegisterTimeout)
-			err := c.connectAndRegister(ctx, false)
-			cancel()
-			if err != nil {
-				c.mu.Lock()
-				c.reconnectWait *= 2
-				if c.reconnectWait > c.cfg.MaxReconnect {
-					c.reconnectWait = c.cfg.MaxReconnect
-				}
-				c.mu.Unlock()
-				continue
+		c.state = StateReconnecting
+		c.mu.Unlock()
+		wait := c.cfg.InitialReconnect
+		for {
+			jitter := time.Duration(rand.Float64() * 0.2 * float64(wait))
+			select {
+			case <-run.ctx.Done():
+				return
+			case <-time.After(wait + jitter):
 			}
-			c.mu.Lock()
-			c.reconnectWait = c.cfg.InitialReconnect
-			c.mu.Unlock()
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-}
-
-func (c *Client) connectAndRegister(ctx context.Context, initial bool) error {
-	if initial {
-		c.setState(StateConnecting)
-	} else {
-		c.setState(StateReconnecting)
-	}
-	conn, err := net.DialTimeout("tcp", c.cfg.MainAddress, c.cfg.RegisterTimeout)
-	if err != nil {
-		return err
-	}
-
-	c.mu.Lock()
-	if !c.running {
-		c.mu.Unlock()
-		_ = conn.Close()
-		return errors.New("client stopped")
-	}
-	c.conn = conn
-	c.readerDone = make(chan struct{})
-	c.pingDone = make(chan struct{})
-	c.pongCh = make(chan struct{}, 1)
-	c.mu.Unlock()
-
-	c.setState(StateRegistering)
-	if err := c.writeRegister(conn); err != nil {
-		_ = conn.Close()
-		return err
-	}
-
-	ack, err := c.readRegisterAck(ctx, conn)
-	if err != nil {
-		_ = conn.Close()
-		return err
-	}
-	if !ack.Success {
-		c.mu.Lock()
-		c.authFailed = true
-		c.mu.Unlock()
-		_ = conn.Close()
-		if ack.Error != nil {
-			return fmt.Errorf("register failed: %s", *ack.Error)
-		}
-		return errors.New("register failed")
-	}
-
-	c.setState(StateConnected)
-	go c.readLoop(conn, c.readerDone, c.pingDone)
-	go c.pingLoop(conn, c.pingDone)
-	return nil
-}
-
-func (c *Client) readLoop(conn net.Conn, readerDone chan struct{}, pingDone chan struct{}) {
-	defer close(readerDone)
-	for {
-		payload, err := c.readFrame(conn)
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				c.handleDisconnect(conn, pingDone)
+			var err error
+			s, err = c.connectAndRegister(run.ctx, run)
+			if err == nil {
+				break
+			}
+			if errors.Is(err, errRejected) || run.ctx.Err() != nil {
 				return
 			}
-			c.handleDisconnect(conn, pingDone)
+			wait = min(2*wait, c.cfg.MaxReconnect)
+		}
+	}
+}
+
+var errRejected = errors.New("register failed")
+
+func (c *Client) connectAndRegister(ctx context.Context, run *clientRun) (*session, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.cfg.RegisterTimeout)
+	defer cancel()
+	stopCancel := context.AfterFunc(run.ctx, cancel)
+	defer stopCancel()
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", c.cfg.MainAddress)
+	if err != nil {
+		return nil, err
+	}
+	stopClose := context.AfterFunc(ctx, func() { conn.Close() })
+	c.mu.Lock()
+	if run.ctx.Err() == nil {
+		c.state = StateRegistering
+	}
+	c.mu.Unlock()
+
+	err = c.writeRegister(conn)
+	if err == nil {
+		err = c.readRegisterAck(conn)
+	}
+	stopClose()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	if run.ctx.Err() != nil {
+		err = run.ctx.Err()
+	}
+	if err != nil {
+		conn.Close()
+		if run.ctx.Err() == nil {
+			c.state = StateReconnecting
+		}
+		return nil, err
+	}
+	s := &session{
+		Conn:     conn,
+		done:     make(chan struct{}),
+		pong:     make(chan struct{}, 1),
+		listSlot: make(chan struct{}, 1),
+		nodes:    make(chan []json.RawMessage, 1),
+	}
+	c.active = s
+	c.state = StateConnected
+	return s, nil
+}
+
+func (c *Client) readLoop(s *session) {
+	for {
+		payload, err := c.readFrame(s)
+		if err != nil {
 			return
 		}
-
 		var text string
-		if err := json.Unmarshal(payload, &text); err == nil {
+		if json.Unmarshal(payload, &text) == nil {
 			switch text {
 			case "Ping":
-				_ = c.writeFrame(conn, "Pong")
+				if c.writeFrame(s, "Pong") != nil {
+					return
+				}
 			case "Pong":
 				select {
-				case c.pongCh <- struct{}{}:
+				case s.pong <- struct{}{}:
 				default:
 				}
 			}
 			continue
 		}
-
 		var nl nodeListMessage
-		if err := json.Unmarshal(payload, &nl); err == nil && len(nl.NodeList.Nodes) >= 0 {
+		if json.Unmarshal(payload, &nl) == nil && nl.NodeList.Nodes != nil {
 			select {
-			case c.nodeListCh <- nl.NodeList.Nodes:
+			case s.nodes <- nl.NodeList.Nodes:
 			default:
-				<-c.nodeListCh
-				c.nodeListCh <- nl.NodeList.Nodes
 			}
-			continue
 		}
 	}
 }
 
-func (c *Client) pingLoop(conn net.Conn, done chan struct{}) {
+func (c *Client) pingLoop(s *session) {
 	ticker := time.NewTicker(c.cfg.PingInterval)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-done:
+		case <-s.done:
 			return
 		case <-ticker.C:
-			if err := c.writeFrame(conn, "Ping"); err != nil {
-				c.handleDisconnect(conn, done)
+			if c.writeFrame(s, "Ping") != nil {
+				s.Close()
 				return
 			}
 			select {
-			case <-c.pongCh:
+			case <-s.pong:
 			case <-time.After(c.cfg.PingInterval):
-				c.handleDisconnect(conn, done)
+				s.Close()
 				return
-			case <-done:
+			case <-s.done:
 				return
 			}
 		}
 	}
-}
-
-func (c *Client) handleDisconnect(conn net.Conn, pingDone chan struct{}) {
-	c.mu.Lock()
-	if c.conn == conn {
-		c.conn = nil
-	}
-	running := c.running
-	c.mu.Unlock()
-	select {
-	case <-pingDone:
-	default:
-		close(pingDone)
-	}
-	_ = conn.Close()
-	if running && c.State() != StateStopping {
-		c.setState(StateReconnecting)
-	}
-}
-
-func (c *Client) activeConn() (net.Conn, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.conn == nil || c.State() != StateConnected {
-		return nil, errors.New("registry client is not connected")
-	}
-	return c.conn, nil
-}
-
-func (c *Client) setState(state ConnectionState) {
-	c.state.Store(state)
 }
 
 func (c *Client) writeRegister(conn net.Conn) error {
@@ -394,40 +369,22 @@ func (c *Client) writeDeregister(conn net.Conn) error {
 	return c.writeFrame(conn, msg)
 }
 
-func (c *Client) readRegisterAck(ctx context.Context, conn net.Conn) (*struct {
-	Success bool
-	Error   *string
-}, error) {
-	type result struct {
-		ack *struct {
-			Success bool
-			Error   *string
-		}
-		err error
+func (c *Client) readRegisterAck(conn net.Conn) error {
+	payload, err := c.readFrame(conn)
+	if err != nil {
+		return err
 	}
-	ch := make(chan result, 1)
-	go func() {
-		payload, err := c.readFrame(conn)
-		if err != nil {
-			ch <- result{err: err}
-			return
-		}
-		var ack registerAckMessage
-		if err := json.Unmarshal(payload, &ack); err != nil {
-			ch <- result{err: err}
-			return
-		}
-		ch <- result{ack: &struct {
-			Success bool
-			Error   *string
-		}{Success: ack.RegisterAck.Success, Error: ack.RegisterAck.Error}}
-	}()
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case ret := <-ch:
-		return ret.ack, ret.err
+	var ack registerAckMessage
+	if err := json.Unmarshal(payload, &ack); err != nil {
+		return err
 	}
+	if ack.RegisterAck.Success {
+		return nil
+	}
+	if ack.RegisterAck.Error != nil {
+		return fmt.Errorf("%w: %s", errRejected, *ack.RegisterAck.Error)
+	}
+	return errRejected
 }
 
 func (c *Client) writeFrame(conn net.Conn, msg any) error {
@@ -438,6 +395,11 @@ func (c *Client) writeFrame(conn net.Conn, msg any) error {
 	frame := make([]byte, 4+len(payload))
 	binary.BigEndian.PutUint32(frame[:4], uint32(len(payload)))
 	copy(frame[4:], payload)
+	if c.cfg.RegisterTimeout > 0 {
+		if err := conn.SetWriteDeadline(time.Now().Add(c.cfg.RegisterTimeout)); err != nil {
+			return err
+		}
+	}
 	_, err = conn.Write(frame)
 	return err
 }
@@ -448,7 +410,8 @@ func (c *Client) readFrame(conn net.Conn) ([]byte, error) {
 		return nil, err
 	}
 	size := binary.BigEndian.Uint32(header)
-	if size > 64*1024 {
+	// A NodeList contains many registrations. Match the gateway's response limit.
+	if size > 8*1024*1024 {
 		return nil, fmt.Errorf("frame too large: %d", size)
 	}
 	payload := make([]byte, size)

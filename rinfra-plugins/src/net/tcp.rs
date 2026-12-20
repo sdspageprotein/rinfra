@@ -62,6 +62,14 @@ impl TcpServer {
             )
         })?;
 
+        self.serve(listener, shutdown).await
+    }
+
+    pub(crate) async fn serve(
+        self,
+        listener: TcpListener,
+        shutdown: CancellationToken,
+    ) -> Result<(), AppError> {
         if self.pipeline.is_empty() {
             info!(
                 listener = %self.listener_name,
@@ -86,12 +94,18 @@ impl TcpServer {
         let pipeline = Arc::new(self.pipeline);
         let middlewares = Arc::new(self.middlewares);
 
+        let mut connections = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => {
                     info!(listener = %name, "tcp server shutting down");
                     break;
+                }
+                Some(result) = connections.join_next(), if !connections.is_empty() => {
+                    if let Err(e) = result {
+                        error!(error = %e, "connection task failed");
+                    }
                 }
                 result = listener.accept() => {
                     match result {
@@ -101,7 +115,7 @@ impl TcpServer {
                             let cancel = shutdown.clone();
                             let pl = pipeline.clone();
                             let mws = middlewares.clone();
-                            tokio::spawn(
+                            connections.spawn(
                                 handle_tcp_connection(stream, peer, n, h, max_frame, pl, mws, cancel)
                             );
                         }
@@ -110,6 +124,12 @@ impl TcpServer {
                         }
                     }
                 }
+            }
+        }
+        drop(listener);
+        while let Some(result) = connections.join_next().await {
+            if let Err(e) = result {
+                error!(error = %e, "connection task failed during shutdown");
             }
         }
         Ok(())
@@ -372,6 +392,7 @@ mod tests {
         cancel.cancel();
     }
 
+    #[cfg(feature = "compress")]
     #[tokio::test]
     async fn test_tcp_server_echo_with_lz4_pipeline() {
         use rinfra_core::compress::Compressor;

@@ -36,9 +36,8 @@ pub enum TimerSchedule {
 pub enum TimerScope {
     /// Every node runs this task independently (heartbeat, local cache refresh, …).
     Node,
-    /// Only one node in the cluster executes this task per trigger
-    /// (daily report, data cleanup, …). Requires a [`DistributedLock`] to
-    /// be available; falls back to `Node` semantics otherwise.
+    /// SimpleTimerEngine needs a shared lock. It retains a claim for each
+    /// trigger for lock_ttl_secs. Handlers should be idempotent beyond that window.
     Cluster,
 }
 
@@ -85,9 +84,21 @@ impl TimerTask {
         }
     }
 
-    /// Set the execution scope.
+    /// Entering cluster scope gives independently constructed tasks with
+    /// the same name a stable identity. Use cluster_id for a custom identity.
     pub fn scope(mut self, scope: TimerScope) -> Self {
+        if scope == TimerScope::Cluster && self.scope != scope {
+            self.id = self.name.clone();
+        }
         self.scope = scope;
+        self
+    }
+
+    /// Schedule across nodes with an explicit, stable ID. Different jobs
+    /// sharing a display name should use different IDs.
+    pub fn cluster_id(mut self, id: impl Into<String>) -> Self {
+        self.scope = TimerScope::Cluster;
+        self.id = id.into();
         self
     }
 

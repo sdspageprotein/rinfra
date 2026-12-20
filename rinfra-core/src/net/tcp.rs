@@ -32,7 +32,7 @@ pub trait TcpHandler: Send + Sync + 'static {
 // TCP Middleware
 // ---------------------------------------------------------------------------
 
-/// Middleware for TCP connections, analogous to [`HttpMiddleware`] for HTTP.
+/// Middleware for TCP connections, analogous to [`HttpMiddleware`](crate::net::HttpMiddleware) for HTTP.
 ///
 /// Hooks run in `order` sequence for `on_connect` / `on_inbound`,
 /// reverse order for `on_outbound` / `on_disconnect`.

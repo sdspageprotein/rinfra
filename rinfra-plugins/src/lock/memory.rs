@@ -61,10 +61,12 @@ impl DistributedLock for InMemoryLock {
         let mut locks = self.locks.lock().await;
         let now = Instant::now();
 
-        if let Some(entry) = locks.get(key) {
-            if now >= entry.expires_at {
-                locks.remove(key);
-            }
+        // Expiring claims can use a fresh key for every timer occurrence.
+        // Sweep before growing the table, even when a key is never reused.
+        if locks.len() == locks.capacity() {
+            locks.retain(|_, entry| now < entry.expires_at);
+        } else if locks.get(key).is_some_and(|entry| now >= entry.expires_at) {
+            locks.remove(key);
         }
 
         if locks.contains_key(key) {

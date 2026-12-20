@@ -2,7 +2,6 @@ use async_trait::async_trait;
 use rinfra_core::config::WasmScriptConfig;
 use rinfra_core::error::{AppError, ErrorCode};
 use rinfra_core::script::{ScriptEngine, ScriptOutput};
-use tracing::info;
 
 /// WASM script execution engine.
 /// In P2b this is a structural stub validating the interface.
@@ -19,7 +18,7 @@ impl WasmEngine {
 
 #[async_trait]
 impl ScriptEngine for WasmEngine {
-    async fn execute(&self, script: &[u8], input: &[u8]) -> Result<ScriptOutput, AppError> {
+    async fn execute(&self, script: &[u8], _input: &[u8]) -> Result<ScriptOutput, AppError> {
         if !self.config.enabled {
             return Err(AppError::new(
                 ErrorCode::ScriptExecFailed,
@@ -34,25 +33,10 @@ impl ScriptEngine for WasmEngine {
             ));
         }
 
-        info!(
-            engine = "wasm",
-            script_size = script.len(),
-            input_size = input.len(),
-            fuel_limit = self.config.fuel_limit,
-            "executing WASM script"
-        );
-
-        // Stub: echo input as result, no actual WASM execution
-        // Real implementation will use wasmtime to:
-        // 1. Compile the WASM module
-        // 2. Create a store with fuel limits
-        // 3. Instantiate and call the entry point
-        // 4. Collect stdout and return value
-        Ok(ScriptOutput {
-            stdout: String::new(),
-            result: input.to_vec(),
-            exit_code: 0,
-        })
+        Err(AppError::new(
+            ErrorCode::ScriptExecFailed,
+            "WASM execution is not implemented",
+        ))
     }
 
     fn engine_name(&self) -> &str {
@@ -95,9 +79,8 @@ mod tests {
     #[tokio::test]
     async fn test_wasm_engine_execute_stub() {
         let engine = WasmEngine::new(enabled_config());
-        let result = engine.execute(b"fake-wasm", b"hello").await.unwrap();
-        assert_eq!(result.exit_code, 0);
-        assert_eq!(result.result, b"hello");
+        let result = engine.execute(b"fake-wasm", b"hello").await;
+        assert_eq!(result.unwrap_err().code, ErrorCode::ScriptExecFailed);
     }
 
     #[test]

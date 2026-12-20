@@ -1,3 +1,4 @@
+#![cfg(feature = "cluster")]
 //! Worker-side graceful shutdown sequence.
 //!
 //! The main node under test is a recording stub rather than the real

@@ -12,6 +12,7 @@ use rinfra_core::response::ApiResponse;
 pub struct RateLimitState {
     pub limiter: Arc<dyn RateLimiter>,
     pub key_strategy: String,
+    pub fail_open: bool,
 }
 
 pub async fn rate_limit_middleware(
@@ -45,9 +46,20 @@ pub async fn rate_limit_middleware(
             );
             resp
         }
-        Err(e) => {
+        Err(e) if state.fail_open => {
             tracing::warn!(error = %e, "rate limiter check failed, allowing request");
             next.run(req).await
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "rate limiter unavailable");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ApiResponse::<()>::from_error_code(
+                    ErrorCode::Internal,
+                    "rate limiter unavailable",
+                )),
+            )
+                .into_response()
         }
     }
 }
@@ -116,6 +128,7 @@ mod tests {
 
     fn test_app(limiter: Arc<dyn RateLimiter>) -> Router {
         let state = Arc::new(RateLimitState {
+            fail_open: false,
             limiter,
             key_strategy: "global".to_string(),
         });
@@ -126,6 +139,22 @@ mod tests {
                 rate_limit_middleware,
             ))
             .with_state(state)
+    }
+
+    #[cfg(feature = "redis")]
+    #[tokio::test]
+    async fn unavailable_limiter_returns_503_by_default() {
+        let limiter = crate::ratelimit::RedisRateLimiter::new(&Default::default());
+        let response = test_app(Arc::new(limiter))
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/data")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]

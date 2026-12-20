@@ -44,7 +44,7 @@ impl FromDbValue for bool {
 impl FromDbValue for i32 {
     fn from_db_value(val: &DbValue) -> Result<Self, AppError> {
         match val {
-            DbValue::Int(v) => Ok(*v as i32),
+            DbValue::Int(v) => i32::try_from(*v).map_err(|_| type_error("i32", val)),
             _ => Err(type_error("i32", val)),
         }
     }

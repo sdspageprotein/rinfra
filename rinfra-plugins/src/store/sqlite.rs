@@ -1,6 +1,7 @@
 #![cfg(feature = "sqlite")]
 
 use std::time::Instant;
+use super::PoolSource;
 
 use async_trait::async_trait;
 use rinfra_core::config::SqliteConfig;
@@ -11,16 +12,41 @@ use sqlx::{Column, Row, SqlitePool, TypeInfo};
 use tokio::sync::{Mutex, RwLock};
 use tracing::{info, warn};
 
+/// SQLite pool adapter. Pool-backed queries run in SQLite's autocommit mode.
+/// Use [`DbConnection::query_returning`] for `INSERT/UPDATE/DELETE ... RETURNING`
+/// to roll back the write if decoding a result row fails.
 pub struct SqliteStore {
     config: SqliteConfig,
     pool: RwLock<Option<SqlitePool>>,
+    source: PoolSource,
 }
 
 impl SqliteStore {
+    /// Reuse a host pool without migrations, reconnecting or closing it on shutdown.
+    pub fn from_pool(pool: SqlitePool) -> Self {
+        Self {
+            config: SqliteConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            pool: RwLock::new(Some(pool)),
+            source: PoolSource::Shared,
+        }
+    }
+
+    /// Transfer shutdown responsibility for this pool to the adapter.
+    pub fn from_owned_pool(pool: SqlitePool) -> Self {
+        Self {
+            source: PoolSource::Transferred,
+            ..Self::from_pool(pool)
+        }
+    }
+
     pub fn new(config: SqliteConfig) -> Self {
         Self {
             config,
             pool: RwLock::new(None),
+            source: PoolSource::Config,
         }
     }
 
@@ -35,6 +61,9 @@ impl SqliteStore {
 #[async_trait]
 impl Store for SqliteStore {
     async fn connect(&self) -> Result<(), AppError> {
+        if self.source != PoolSource::Config {
+            return self.pool().await.map(|_| ());
+        }
         if !self.config.enabled {
             info!("sqlite store disabled, skipping connect");
             return Ok(());
@@ -58,15 +87,16 @@ impl Store for SqliteStore {
 
     async fn disconnect(&self) -> Result<(), AppError> {
         if let Some(pool) = self.pool.write().await.take() {
-            pool.close().await;
+            if self.source != PoolSource::Shared {
+                pool.close().await;
+            }
             info!("sqlite store disconnected");
         }
         Ok(())
     }
 
     async fn health_check(&self) -> Result<bool, AppError> {
-        let guard = self.pool.read().await;
-        let Some(pool) = guard.as_ref() else {
+        let Some(pool) = self.pool.read().await.clone() else {
             if !self.config.enabled {
                 return Ok(true);
             }
@@ -75,7 +105,7 @@ impl Store for SqliteStore {
         let labels = [("backend", "sqlite")];
         metrics::gauge!("db_pool_size", &labels).set(pool.size() as f64);
         metrics::gauge!("db_pool_idle", &labels).set(pool.num_idle() as f64);
-        match sqlx::query("SELECT 1").execute(pool).await {
+        match sqlx::query("SELECT 1").execute(&pool).await {
             Ok(_) => Ok(true),
             Err(e) => {
                 warn!(error = %e, "sqlite health check failed");
@@ -241,6 +271,10 @@ impl Transaction for SqliteTransaction {
 
 #[async_trait]
 impl DbConnection for SqliteStore {
+    fn dialect(&self) -> rinfra_core::store::SqlDialect {
+        rinfra_core::store::SqlDialect::Sqlite
+    }
+
     async fn executor(&self) -> Result<Box<dyn DbExecutor>, AppError> {
         let pool = self.pool().await?;
         Ok(Box::new(SqliteExecutor {
@@ -285,30 +319,73 @@ fn sqlite_row_to_db_row(row: &sqlx::sqlite::SqliteRow) -> Result<DbRow, AppError
     let columns: Vec<String> = row.columns().iter().map(|c| c.name().to_string()).collect();
     let mut values = Vec::with_capacity(columns.len());
     for col in row.columns() {
-        let type_name = col.type_info().name();
-        let val = match type_name {
-            "BOOLEAN" => {
-                let v: Option<bool> = row.try_get(col.ordinal()).ok();
-                v.map(DbValue::Bool).unwrap_or(DbValue::Null)
-            }
-            "INTEGER" => {
-                let v: Option<i64> = row.try_get(col.ordinal()).ok();
-                v.map(DbValue::Int).unwrap_or(DbValue::Null)
-            }
-            "REAL" => {
-                let v: Option<f64> = row.try_get(col.ordinal()).ok();
-                v.map(DbValue::Float).unwrap_or(DbValue::Null)
-            }
-            "BLOB" => {
-                let v: Option<Vec<u8>> = row.try_get(col.ordinal()).ok();
-                v.map(DbValue::Bytes).unwrap_or(DbValue::Null)
-            }
-            _ => {
-                let v: Option<String> = row.try_get(col.ordinal()).ok();
-                v.map(DbValue::Text).unwrap_or(DbValue::Null)
-            }
+        use sqlx::ValueRef;
+        let index = col.ordinal();
+        let decode = |e: sqlx::Error| {
+            AppError::new(
+                ErrorCode::StoreQueryFailed,
+                format!(
+                    "failed to decode column '{}' ({}): {e}",
+                    col.name(),
+                    col.type_info().name()
+                ),
+            )
+        };
+        let raw = row.try_get_raw(index).map_err(decode)?;
+        if raw.is_null() {
+            values.push(DbValue::Null);
+            continue;
+        }
+        let val = match raw.type_info().name() {
+            "BOOLEAN" => DbValue::Bool(row.try_get(index).map_err(decode)?),
+            "INTEGER" => DbValue::Int(row.try_get(index).map_err(decode)?),
+            "REAL" => DbValue::Float(row.try_get(index).map_err(decode)?),
+            "BLOB" => DbValue::Bytes(row.try_get(index).map_err(decode)?),
+            _ => DbValue::Text(row.try_get(index).map_err(decode)?),
         };
         values.push(val);
     }
     Ok(DbRow::new(columns, values))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn query_returning_commits_only_after_every_row_decodes() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let db = SqliteStore::from_pool(pool.clone());
+        let exec = db.executor().await.unwrap();
+        exec.execute("CREATE TABLE sample (amount INTEGER)", &[])
+            .await
+            .unwrap();
+
+        // The second row contains invalid UTF-8. Neither write should survive.
+        let sql = "INSERT INTO sample VALUES (1), (2)
+                   RETURNING CASE WHEN amount = 2 THEN CAST(x'80' AS TEXT) ELSE 'ok' END AS label";
+        let err = db
+            .query_returning(sql, &[])
+            .await
+            .err()
+            .expect("decode error");
+        assert_eq!(err.code, ErrorCode::StoreQueryFailed);
+        assert!(err.message.contains("label"));
+        let count = || sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sample").fetch_one(&pool);
+        assert_eq!(count().await.unwrap(), 0);
+
+        let rows = db
+            .query_returning(
+                "INSERT INTO sample VALUES (?) RETURNING amount",
+                &[DbValue::Int(99)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows[0].get::<i64>("amount").unwrap(), 99);
+        assert_eq!(count().await.unwrap(), 1);
+    }
 }

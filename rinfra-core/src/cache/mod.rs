@@ -8,6 +8,22 @@ use crate::error::AppError;
 #[async_trait]
 pub trait Cache: Send + Sync + 'static {
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, AppError>;
+    /// Value and remaining lifetime. None for the lifetime means persistent.
+    /// Backends without TTL metadata prevent backfill by returning zero.
+    async fn get_with_ttl(
+        &self,
+        key: &str,
+    ) -> Result<Option<(Vec<u8>, Option<Duration>)>, AppError> {
+        Ok(self.get(key).await?.map(|v| (v, Some(Duration::ZERO))))
+    }
+
+    async fn clear(&self) -> Result<(), AppError> {
+        Err(AppError::new(
+            crate::error::ErrorCode::CacheDeleteFailed,
+            "cache clearing unsupported",
+        ))
+    }
+
     async fn set(&self, key: &str, value: Vec<u8>) -> Result<(), AppError>;
     async fn set_with_ttl(&self, key: &str, value: Vec<u8>, ttl: Duration) -> Result<(), AppError>;
     async fn delete(&self, key: &str) -> Result<(), AppError>;

@@ -14,14 +14,13 @@ use tonic::transport::server::Router as TonicRouter;
 #[cfg(feature = "http-client")]
 use super::client::CliClient;
 use super::handlers;
-use super::{
-    Cli, Commands, ConfigCommands, PluginCommands, ServerArgs, ServerCommands,
-};
 #[cfg(feature = "http-client")]
 use super::{CacheCommands, ClusterCacheCommands, ClusterCommands};
+use super::{Cli, Commands, ConfigCommands, PluginCommands, ServerArgs, ServerCommands};
 use crate::Application;
 use rinfra_core::plugin::Plugin;
 
+type HttpLayer = Box<dyn FnOnce(Router) -> Router + Send>;
 type HttpRouterFn = Box<dyn FnOnce(Arc<AppState>) -> Router + Send>;
 #[cfg(feature = "grpc")]
 type GrpcServiceFn = Box<dyn FnOnce(TonicRouter) -> TonicRouter + Send>;
@@ -50,7 +49,9 @@ type ExtraCmdHandler = Box<dyn FnOnce(&[String], &RinfraConfig, OutputFormat) ->
 /// ```
 pub struct RunOptions {
     plugins: Vec<Box<dyn Plugin>>,
+    replacements: Vec<Box<dyn Plugin>>,
     http_routers: Vec<(String, HttpRouterFn)>,
+    http_layers: Vec<(String, HttpLayer)>,
     ws_handlers: Vec<(String, Arc<dyn WsHandler>)>,
     tcp_handlers: Vec<(String, Arc<dyn TcpHandler>)>,
     #[cfg(feature = "grpc")]
@@ -63,7 +64,9 @@ impl RunOptions {
     pub fn new() -> Self {
         Self {
             plugins: Vec::new(),
+            replacements: Vec::new(),
             http_routers: Vec::new(),
+            http_layers: Vec::new(),
             ws_handlers: Vec::new(),
             tcp_handlers: Vec::new(),
             #[cfg(feature = "grpc")]
@@ -78,12 +81,29 @@ impl RunOptions {
         self
     }
 
+    /// Replace a built-in plugin in place by its manifest name.
+    pub fn replace_plugin(mut self, plugin: Box<dyn Plugin>) -> Self {
+        self.replacements.push(plugin);
+        self
+    }
+
     pub fn http_router(
         mut self,
         listener: &str,
         f: impl FnOnce(Arc<AppState>) -> Router + Send + 'static,
     ) -> Self {
         self.http_routers.push((listener.to_string(), Box::new(f)));
+        self
+    }
+
+    /// Transform one listener's complete Axum router, including plugin routes.
+    pub fn map_http_router(
+        mut self,
+        listener: &str,
+        layer: impl FnOnce(Router) -> Router + Send + 'static,
+    ) -> Self {
+        self.http_layers
+            .push((listener.to_string(), Box::new(layer)));
         self
     }
 
@@ -165,7 +185,12 @@ pub async fn run_with_cli(cli: Cli, opts: RunOptions) {
                     handlers::handle_config_show(&config_path, format);
                 }
             }
-            ConfigCommands::Validate => handlers::handle_config_validate(&config_path, format),
+            ConfigCommands::Validate => handlers::validate_with_plugins(
+                &config_path,
+                format,
+                opts.plugins,
+                opts.replacements,
+            ),
             ConfigCommands::Init(init_args) => {
                 handlers::handle_config_init(&init_args.output, init_args.force);
             }
@@ -204,7 +229,9 @@ pub async fn run_with_cli(cli: Cli, opts: RunOptions) {
                         }
                         ClusterCacheCommands::Flush { yes } => {
                             if !yes {
-                                eprintln!("Warning: this will flush cache on all cluster nodes.");
+                                eprintln!(
+                                    "Warning: this clears the target node cache and its shared cache namespace."
+                                );
                                 eprintln!("Use --yes to confirm.");
                                 std::process::exit(1);
                             }
@@ -268,8 +295,14 @@ fn find_config(hint: &str) -> String {
 async fn run_server(config_path: &str, opts: RunOptions) {
     let mut builder = Application::builder().config_path(config_path);
 
+    for p in opts.replacements {
+        builder = builder.replace_plugin(p);
+    }
     for p in opts.plugins {
         builder = builder.plugin(p);
+    }
+    for (listener, layer) in opts.http_layers {
+        builder = builder.map_http_router(&listener, layer);
     }
     for (listener, f) in opts.http_routers {
         builder = builder.http_router(&listener, f);

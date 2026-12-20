@@ -16,6 +16,7 @@ pub enum CircuitState {
 
 /// Configuration for a [`CircuitBreaker`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CircuitBreakerConfig {
     /// Consecutive failures required to trip from Closed → Open.
     pub failure_threshold: u32,

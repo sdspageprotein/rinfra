@@ -5,7 +5,7 @@ mod multilevel;
 mod redis_cache;
 
 #[cfg(feature = "memory-cache")]
-pub use memory::MemoryCache;
+pub use memory::{MemoryCache, MemoryEntry};
 pub use multilevel::MultilevelCache;
 #[cfg(feature = "redis")]
 pub use redis_cache::RedisCache;

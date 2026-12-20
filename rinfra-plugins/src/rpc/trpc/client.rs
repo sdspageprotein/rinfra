@@ -1,17 +1,30 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rinfra_core::error::{AppError, ErrorCode};
 use rinfra_core::resilience::RetryPolicy;
 use tokio::io::BufReader;
 use tokio::net::TcpStream;
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::oneshot;
 
 use super::protocol::{read_frame, write_frame, Frame, FrameKind};
 
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Vec<u8>, AppError>>>>>;
+
+// A synchronous, short critical section lets cancellation clean up on Drop,
+// including while a request is waiting for capacity in the write queue.
+struct PendingRequest<'a> {
+    requests: &'a PendingMap,
+    id: u64,
+}
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        self.requests.lock().unwrap().remove(&self.id);
+    }
+}
 
 const MAX_RECONNECT_ATTEMPTS: u32 = 3;
 const RECONNECT_BASE_DELAY_MS: u64 = 500;
@@ -32,8 +45,16 @@ impl TrpcClient {
 
         let (write_tx, write_rx) = tokio::sync::mpsc::channel::<Frame>(256);
 
-        tokio::spawn(Self::write_loop(writer, write_rx));
-        tokio::spawn(Self::read_loop(reader, pending.clone()));
+        let requests = pending.clone();
+        tokio::spawn(async move {
+            // Drop both halves (including the queue receiver) before failing
+            // outstanding calls, so no new request can be stranded.
+            tokio::select! {
+                _ = Self::write_loop(writer, write_rx) => {}
+                _ = Self::read_loop(reader, requests.clone()) => {}
+            }
+            requests.lock().unwrap().clear();
+        });
 
         Ok(Self {
             write_tx,
@@ -79,7 +100,11 @@ impl TrpcClient {
         let request_id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
 
-        self.pending.lock().await.insert(request_id, tx);
+        self.pending.lock().unwrap().insert(request_id, tx);
+        let _request = PendingRequest {
+            requests: &self.pending,
+            id: request_id,
+        };
 
         let frame = Frame {
             kind: FrameKind::Request,
@@ -89,19 +114,13 @@ impl TrpcClient {
         };
 
         if self.write_tx.send(frame).await.is_err() {
-            self.pending.lock().await.remove(&request_id);
             return Err(AppError::new(
                 ErrorCode::RpcServiceError,
                 "trpc: connection closed",
             ));
         }
-
-        rx.await.map_err(|_| {
-            AppError::new(
-                ErrorCode::RpcServiceError,
-                "trpc: connection lost while waiting for response",
-            )
-        })?
+        rx.await
+            .map_err(|_| AppError::new(ErrorCode::RpcServiceError, "trpc: connection closed"))?
     }
 
     pub async fn ask_timeout(
@@ -110,13 +129,9 @@ impl TrpcClient {
         payload: Vec<u8>,
         timeout: Duration,
     ) -> Result<Vec<u8>, AppError> {
-        match tokio::time::timeout(timeout, self.ask(service, payload)).await {
-            Ok(result) => result,
-            Err(_) => Err(AppError::new(
-                ErrorCode::RpcServiceError,
-                "trpc: ask timed out",
-            )),
-        }
+        tokio::time::timeout(timeout, self.ask(service, payload))
+            .await
+            .map_err(|_| AppError::new(ErrorCode::RpcServiceError, "trpc: ask timed out"))?
     }
 
     async fn write_loop(
@@ -139,12 +154,12 @@ impl TrpcClient {
             match read_frame(&mut reader).await {
                 Ok(Some(frame)) => match frame.kind {
                     FrameKind::Response => {
-                        if let Some(tx) = pending.lock().await.remove(&frame.request_id) {
+                        if let Some(tx) = pending.lock().unwrap().remove(&frame.request_id) {
                             let _ = tx.send(Ok(frame.payload));
                         }
                     }
                     FrameKind::Error => {
-                        if let Some(tx) = pending.lock().await.remove(&frame.request_id) {
+                        if let Some(tx) = pending.lock().unwrap().remove(&frame.request_id) {
                             let msg = String::from_utf8_lossy(&frame.payload).to_string();
                             let _ = tx.send(Err(AppError::new(
                                 ErrorCode::RpcServiceError,
@@ -167,13 +182,6 @@ impl TrpcClient {
             }
         }
 
-        let mut guard = pending.lock().await;
-        for (_, tx) in guard.drain() {
-            let _ = tx.send(Err(AppError::new(
-                ErrorCode::RpcServiceError,
-                "trpc: connection closed",
-            )));
-        }
     }
 }
 
@@ -183,6 +191,28 @@ impl Clone for TrpcClient {
             write_tx: self.write_tx.clone(),
             pending: self.pending.clone(),
             next_id: self.next_id.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn timeout_cleans_up_waiters_even_with_a_full_queue() {
+        let (write_tx, _rx) = tokio::sync::mpsc::channel(1);
+        let client = TrpcClient {
+            write_tx,
+            pending: Default::default(),
+            next_id: Arc::new(AtomicU64::new(1)),
+        };
+        for _ in 0..2 {
+            let result = client
+                .ask_timeout("test", vec![], Duration::from_millis(10))
+                .await;
+            assert!(result.unwrap_err().message.contains("timed out"));
+            assert!(client.pending.lock().unwrap().is_empty());
         }
     }
 }

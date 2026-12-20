@@ -7,16 +7,26 @@ repository.workspace = true
 description = "Plugin implementations for rinfra"
 
 [features]
-default = ["memory-cache", "metrics", "http-client", "jwt-auth", "compress",
+default = ["cli", "cluster", "logging", "script", "repository", "memory-cache", "metrics", "http-client", "jwt-auth", "compress",
            "timer", "crypto", "codec-msgpack", "codec-protobuf"]
 
 # All optional features enabled
-full = ["postgres", "redis", "grpc", "memory-cache", "http-client", "jwt-auth",
+full = ["cli", "logging", "script", "repository", "postgres", "redis", "grpc", "memory-cache", "http-client", "jwt-auth",
         "metrics", "crypto", "compress", "timer", "codec-msgpack", "codec-protobuf",
         "nats", "redis-mq", "mysql", "sqlite", "telemetry", "cluster-etcd"]
 
+# Infrastructure is always available. Only the application host owns listeners.
+runtime = ["dep:tokio-util", "tokio/signal"]
+http-server = ["dep:tokio-util", "dep:futures-util", "rinfra-core/axum", "dep:axum", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:tower", "dep:tower-http", "dep:bytes"]
+tcp-server = ["futures-util/sink", "dep:bytes", "tokio-util/codec"]
+cli = ["dep:clap", "runtime", "http-server", "tcp-server"]
+logging = ["dep:tracing-appender", "dep:tracing-subscriber"]
+cluster = ["futures-util/sink", "dep:hostname", "dep:bytes", "tokio-util/codec"]
+script = ["dep:base64", "tokio/process"]
+repository = ["rinfra-core/repository"]
+
 # Storage backends
-postgres = ["dep:sqlx"]
+postgres = ["dep:sqlx", "sqlx/postgres", "sqlx/migrate"]
 mysql    = ["dep:sqlx", "sqlx/mysql"]
 sqlite   = ["dep:sqlx", "sqlx/sqlite"]
 
@@ -25,17 +35,19 @@ memory-cache = ["dep:moka"]
 redis        = ["dep:redis"]
 
 # Message Queue
-nats     = ["dep:async-nats"]
-redis-mq = ["redis"]
+nats     = ["dep:tokio-util", "dep:futures-util", "dep:async-nats", "dep:base64"]
+redis-streams = ["dep:tokio-util", "dep:redis"]
+# Compatibility bundle for applications also using Redis cache, locks or limits.
+redis-mq = ["redis-streams", "redis"]
 
 # RPC
-grpc = ["dep:tonic", "dep:tonic-health", "dep:prost-types"]
+grpc = ["dep:futures-util", "dep:tonic", "dep:tonic-health"]
 
 # Cluster discovery backends
 # `etcd-client` 0.14 tracks tonic 0.12 / prost 0.13, matching the pins used by
 # the `grpc` feature. Newer releases moved to tonic 0.13+, which would put two
 # tonic versions in the graph whenever both features are enabled.
-cluster-etcd = ["dep:etcd-client"]
+cluster-etcd = ["cluster", "dep:etcd-client"]
 
 # HTTP Client
 http-client = ["dep:reqwest"]
@@ -44,8 +56,8 @@ http-client = ["dep:reqwest"]
 jwt-auth = ["dep:jsonwebtoken"]
 
 # Observability
-metrics   = ["dep:metrics-exporter-prometheus"]
-telemetry = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-opentelemetry"]
+metrics   = ["http-server", "dep:metrics-exporter-prometheus"]
+telemetry = ["logging", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-opentelemetry"]
 
 # Crypto
 crypto = ["dep:aes-gcm"]
@@ -54,7 +66,7 @@ crypto = ["dep:aes-gcm"]
 compress = ["dep:lz4_flex", "dep:flate2"]
 
 # Timer
-timer = ["dep:cron"]
+timer = ["dep:tokio-util", "dep:futures-util", "dep:cron", "dep:chrono"]
 
 # Codec
 codec-msgpack  = ["dep:rmp-serde"]
@@ -62,28 +74,30 @@ codec-protobuf = ["dep:prost", "dep:prost-types"]
 
 [dependencies]
 # ── Always-on (core) ────────────────────────────────────────────────
-rinfra-core = { path = "../rinfra-core", features = ["axum"] }
+rinfra-core = { path = "../rinfra-core", default-features = false }
 async-trait = "0.1"
-axum = { version = "0.8", features = ["ws"] }
-base64 = "0.22"
-bytes = "1"
-chrono = "0.4"
-clap = { version = "4", features = ["derive"] }
-futures-util = "0.3"
-hostname = "0.4.2"
-http-body-util = "0.1"
+axum = { version = "0.8", features = ["ws"], optional = true }
+base64 = { version = "0.22", optional = true }
+bytes = { version = "1", optional = true }
+chrono = { version = "0.4", optional = true }
+clap = { version = "4", features = ["derive"], optional = true }
+futures-util = { version = "0.3", optional = true }
+hostname = { version = "0.4.2", optional = true }
+http-body-util = { version = "0.1", optional = true }
+hyper = { version = "1", features = ["server", "http1"], optional = true }
+hyper-util = { version = "0.1", features = ["server", "http1", "service", "tokio"], optional = true }
 metrics = "0.24"
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
-tokio = { version = "1", features = ["net", "rt", "macros", "signal", "sync", "time", "process", "fs", "io-util"] }
-tokio-util = { version = "0.7", features = ["codec"] }
-tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["trace", "cors", "timeout"] }
+tokio = { version = "1", features = ["net", "rt", "macros", "sync", "time", "fs", "io-util"] }
+tokio-util = { version = "0.7", optional = true }
+tower = { version = "0.5", features = ["util"], optional = true }
+tower-http = { version = "0.6", features = ["trace", "cors", "timeout"], optional = true }
 tracing = "0.1"
-tracing-appender = "0.2"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tracing-appender = { version = "0.2", optional = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"], optional = true }
 uuid = { version = "1", features = ["v4"] }
 
 # ── Optional (feature-gated) ────────────────────────────────────────
@@ -100,7 +114,7 @@ prost-types = { version = "0.13", optional = true }
 redis = { version = "0.27", features = ["tokio-comp", "connection-manager"], optional = true }
 reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false, optional = true }
 rmp-serde = { version = "1", optional = true }
-sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls", "postgres", "migrate"], optional = true }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls"], optional = true }
 tonic = { version = "0.12", optional = true }
 tonic-health = { version = "0.12", optional = true }
 
@@ -112,6 +126,8 @@ tracing-opentelemetry = { version = "0.28", optional = true }
 async-nats = { version = "0.38", optional = true }
 
 [dev-dependencies]
+futures-util = "0.3"
+axum = "0.8"
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 tower = { version = "0.5", features = ["util"] }

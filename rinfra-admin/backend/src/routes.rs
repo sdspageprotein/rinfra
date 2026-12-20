@@ -127,6 +127,12 @@ fn build_plugins_enabled(config: &RinfraConfig) -> Vec<String> {
     if config.plugins.store.postgres.enabled {
         enabled.push("store.postgres".to_string());
     }
+    if config.plugins.store.mysql.enabled {
+        enabled.push("store.mysql".to_string());
+    }
+    if config.plugins.store.sqlite.enabled {
+        enabled.push("store.sqlite".to_string());
+    }
     if config.plugins.ratelimit.memory.enabled {
         enabled.push("ratelimit.memory".to_string());
     }
@@ -198,6 +204,8 @@ async fn plugins_handler(
     let mut all = vec![
         ("log.stdout", "logging", config.plugins.log.stdout.enabled),
         ("store.postgres", "storage", config.plugins.store.postgres.enabled),
+        ("store.mysql", "storage", config.plugins.store.mysql.enabled),
+        ("store.sqlite", "storage", config.plugins.store.sqlite.enabled),
         ("cache.memory", "cache", config.plugins.cache.memory.enabled),
         ("cache.redis", "cache", config.plugins.cache.redis.enabled),
         ("cache.multilevel", "cache", config.plugins.cache.multilevel.enabled),
@@ -302,17 +310,20 @@ async fn cluster_nodes_handler(
     }))
 }
 
-/// Backend status of this process, falling back to the embedded description when
-/// no reporter is published.
-///
-/// The fallback is what keeps this endpoint answerable on every node: only a
-/// backend with an external dependency has anything to report, and its absence
-/// is itself the answer "embedded, nothing to be unreachable".
+/// Never report a healthy embedded registry for an uninstrumented external provider.
 fn current_backend_status(state: &AppState) -> ClusterBackendStatus {
-    state
-        .cluster_backend()
-        .map(|reporter| reporter.backend_status())
-        .unwrap_or_else(ClusterBackendStatus::embedded)
+    if let Some(reporter) = state.cluster_backend() {
+        return reporter.backend_status();
+    }
+    if state.config.plugins.cluster.is_external() {
+        return ClusterBackendStatus {
+            backend: "external".into(),
+            healthy: false,
+            stale: true,
+            ..ClusterBackendStatus::embedded()
+        };
+    }
+    ClusterBackendStatus::embedded()
 }
 
 /// Backend type, dependency health and mirror freshness.
@@ -430,15 +441,32 @@ struct CacheFlushResult {
 
 async fn cache_flush_handler(
     State(state): State<Arc<AppState>>,
-) -> Json<ApiResponse<CacheFlushResult>> {
-    let msg = if state.cache().is_some() {
-        "cache flush requested"
-    } else {
-        "no cache configured"
+    info: Option<Extension<AdminTokenInfo>>,
+) -> impl IntoResponse {
+    if let Err(e) = require_root(&info) {
+        return e.into_response();
+    }
+    let Some(cache) = state.cache() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ApiResponse::<()>::from_error_code(
+                ErrorCode::CacheDeleteFailed,
+                "no cache configured",
+            )),
+        )
+            .into_response();
     };
-    Json(ApiResponse::success(CacheFlushResult {
-        message: msg.into(),
-    }))
+    match cache.clear().await {
+        Ok(()) => Json(ApiResponse::success(CacheFlushResult {
+            message: "cache cleared".into(),
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ApiResponse::<()>::error(&e)),
+        )
+            .into_response(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -804,6 +832,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cache_flush_requires_root_and_a_configured_cache() {
+        let flush = || {
+            Request::post("/api/admin/cache/flush")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let response = app().oneshot(flush()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let root = AdminTokenInfo {
+            id: "root".into(),
+            role: AdminRole::Root,
+            label: "test".into(),
+            created_at: 0,
+            last_used_at: None,
+            expires_at: None,
+        };
+        let response = app().layer(Extension(root)).oneshot(flush()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
     async fn test_info_endpoint() {
         let response = app()
             .oneshot(
@@ -992,6 +1041,17 @@ mod tests {
         // Pre-existing fields must survive the addition untouched.
         assert_eq!(json["data"]["mode"], "cluster");
         assert_eq!(json["data"]["nodes"][0]["id"], "w1");
+    }
+
+    #[test]
+    fn external_registry_without_reporter_has_unknown_health() {
+        let mut cfg = RinfraConfig::default();
+        cfg.plugins.cluster.mode = "cluster".into();
+        cfg.plugins.cluster.backend = "external".into();
+        let status = current_backend_status(&AppState::new(cfg));
+        assert_eq!(status.backend, "external");
+        assert!(!status.healthy && status.stale);
+        assert!(status.endpoints.is_none());
     }
 
     /// Reporter standing in for a live etcd backend, so these tests need neither

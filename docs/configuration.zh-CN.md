@@ -40,7 +40,7 @@ app:
 ```yaml
 runtime:
   shutdown:
-    grace_period_secs: 30       # 优雅关闭总超时（秒）
+    grace_period_secs: 30       # 在途请求和服务注销共用的等待时间（秒）
     component_timeout_secs: 10  # 单个组件关闭超时（秒）
 ```
 
@@ -93,6 +93,7 @@ plugins:
             rate_limit:
               enabled: false
               key_strategy: "ip"  # ip | header
+              fail_open: false    # 限流器故障时返回 503，设为 true 则放行
           ws:                    # WebSocket 配置
             enabled: false
             ping_interval_secs: 30
@@ -124,7 +125,7 @@ plugins:
     ping_interval_secs: 10     # 心跳间隔（秒）
     offline_ttl_secs: 60       # 仅 Main：Offline 节点被驱逐前的保留时长（秒）
     drain_wait_secs: 10        # 仅 Worker：注销前的 Draining 排空时长（秒）
-    backend: embedded          # 服务发现后端：embedded（默认）| etcd
+    backend: embedded          # 服务发现后端：embedded（默认）| etcd | external
 ```
 
 | 字段 | 适用角色 | 默认值 | 说明 |
@@ -133,9 +134,15 @@ plugins:
 | `drain_wait_secs` | worker | `10` | 关闭时 Worker 先向 Main 上报 `Draining` 状态，等待该时长让调用方停止向本节点分发新流量、同时让在途请求处理完毕，之后才发送 `Deregister`。设为 `0` 表示跳过排空，直接注销。 |
 | `backend` | main、worker | `embedded` | 由哪个后端持有节点列表，取值见下文。未知取值会以 `CLUSTER_BACKEND_UNSUPPORTED` 启动失败。 |
 
-关于关闭时长：启用 `drain_wait_secs` 会让 Worker 的关闭过程相应变长。在容器编排环境中，需把
-`terminationGracePeriodSeconds` 设置为大于 `drain_wait_secs + runtime.shutdown.grace_period_secs`，
-否则平台会在节点仍在排空时发送 `SIGKILL`，关闭流程走不到 `Deregister` 这一步。
+业务监听器的端口配置为 `0`（例如 `bind: "0.0.0.0:0"`）时，embedded Worker 和 etcd 节点按 `plugins.net.listeners` 的顺序上报各监听器实际分配到的端口。原始配置中的端口仍为 `0`。
+
+embedded Worker 每次注册成功后立即请求节点列表。连续三次心跳都未收到网关消息时，Worker 会在下一次心跳时重连。新列表到达前保留上一次快照。
+
+同一集群 TCP 网关上，重复注册相同的 `node_id` 时，最近一次成功注册的连接持有该节点。旧连接可以完成退出流程，其心跳、状态更新、注销或断开都不会改变新注册的节点。并行运行且需要各自接收流量的实例应使用不同的 ID。
+
+关闭期间 `/readyz` 返回 503。Runtime 停止接收新请求，等待 HTTP、TCP、tRPC、gRPC 和 WebSocket 在途工作结束，同时执行集群注销。它们共用 `runtime.shutdown.grace_period_secs`。超过期限时剩余服务任务会被取消。框架会等待 HTTP 连接、处理器、流式响应和 WebSocket 回调退出，再等待后台任务结束，最后按逆序清理插件。每个异步等待或清理回调单独受 `component_timeout_secs` 限制。建议将 `drain_wait_secs` 设得比宽限期短，容器的 `terminationGracePeriodSeconds` 还应留出插件清理时间。自定义插件可通过 `add_stop_hook` 和 `add_drain_hook` 管理后台任务。
+
+在 `mode: cluster` 下使用 `backend: external` 时，由插件调用 `ctx.set_node_registry(...)` 提供服务发现。该模式不要求 `cluster` 功能，不监听集群端口，注册、心跳与注销交给提供方。缺少注册表会导致启动失败。
 
 #### plugins.cluster.etcd — etcd 后端
 
@@ -180,6 +187,8 @@ plugins:
 | `tls.client_cert_path` / `tls.client_key_path` | `""` | 客户端证书与私钥，两者都配置即启用 mTLS。 |
 | `tls.domain_name` | `""` | 覆盖证书校验时使用的域名，供以 IP 直连的部署使用。 |
 
+管理员设置的 `Draining` 和 `Offline` 按节点 ID 保存在 `<namespace>/desired-status/<node_id>`，独立于存活租约。将该节点设为 `Online` 会删除对应设置。启用了 etcd RBAC 且仅授权 `nodes/` 的部署，升级前请给注册节点增加对 `<namespace>/desired-status/` 的读取权限，给执行管理操作的节点增加该前缀的读写权限。
+
 在 `backend: etcd` 下语义发生变化的字段：
 
 | 字段 | etcd 模式下的行为 |
@@ -209,6 +218,14 @@ Main 节点挂掉后继续可用，或需要多个 Main 节点对外给出一致
 
 ### plugins.store — 数据库
 
+可以同时启用多个数据库。单库自动作为默认库。多库可设置 `plugins.store.default: postgres`，也可保留空缺并通过 `state.db_named("postgres")` 按名访问。多库未指定默认库时，`db()` 和 `store()` 返回 `None`，即使只有一个库连接成功也不会切换写入目标。自定义插件可以注册更多同类型数据源。
+
+数据库、缓存和限流的 `default` 都可以填写自定义插件注册的名称。显式指定的实例在全部插件构建后仍不可用时，启动会失败，包括可选后端连接失败的情况。
+
+应用启动时会在插件注册完成后检查所有启用且标记为 `required` 的数据库、Redis 缓存和 Redis 限流器，以及选中的消息总线。即使构建时缺少对应 feature，只要自定义插件注册了指定名称的服务或提供了 `MessageBus`，检查仍可通过。静态配置检查无法确认运行时注册结果。
+
+PostgreSQL、SQLite 和 MySQL 通用仓储的 `create` 和 `update` 会在同一事务内写入、读回并转换实体。解码或实体转换失败时回滚。MySQL 通过同一连接的 `LAST_INSERT_ID()` 读取自增主键。网络中断导致提交结果未知时，重试仍需业务幂等保护。
+
 ```yaml
 plugins:
   store:
@@ -228,6 +245,12 @@ plugins:
 
 ### plugins.cache — 缓存
 
+内存和 Redis 可以独立使用。开启 multilevel 默认复用内存和 Redis 作为 L1 和 L2，直接修改某一层会绕过另一层。可用 `plugins.cache.default` 指定实例，省略时依次选取可用的 multilevel、redis、memory。Redis 可选且连接失败时不会注册 redis 或 multilevel。
+
+通过同一 `MultilevelCache` 写入、删除或清空后，先前的并发读取无法把旧数据重新写回 L1。已经开始的读取仍可能返回旧值。其他进程的 L1 和直接通过原生 SDK 写入的单层缓存需自行协调。
+
+管理接口只清理默认缓存。清缓存需要 Root 管理令牌，CLI 通过 RINFRA_ADMIN_TOKEN 读取。Redis 只允许清理专用 namespace 下的键。设置 namespace 会使用新键名，已有的无前缀键保留。清理范围包括目标实例的 L1 和共享 L2，其他实例的 L1 仍按 TTL 过期。
+
 ```yaml
 plugins:
   cache:
@@ -237,13 +260,17 @@ plugins:
       ttl_secs: 300            # 默认 TTL（秒）
     redis:
       enabled: false
+      namespace: ""
       url: "redis://127.0.0.1:6379"
       required: false
     multilevel:
-      enabled: false           # 需要 memory + redis 同时启用
+      enabled: false
+      isolated_l1: false
       l1_max_capacity: 10000
       l1_ttl_secs: 60
 ```
+
+`isolated_l1: true` 为多级缓存单独创建 L1，此时可以关闭 `memory.enabled`。容量和 TTL 使用 `multilevel.l1_*`，独立内存缓存保留自己的设置。两种模式都需要编译 `memory-cache` 和 `redis` 并启用 Redis。
 
 ### plugins.mq — 消息队列
 
@@ -256,13 +283,30 @@ plugins:
     nats:                      # 需要 feature = "nats"
       url: "nats://localhost:4222"
       stream_name: rinfra
+      subject_prefix: rinfra
+      create_stream: true
+      create_consumer: true
       consumer_group: rinfra-workers
-    redis_streams:             # 需要 feature = "redis-mq"
+      max_pending_acks: 4096
+      pending_ack_ttl_secs: 300
+    redis_streams:             # 需要 feature = "redis-streams" / "redis-mq"
+      batch_size: 10           # 每个接收端按需拉取的单批消息数上限
+      claim_idle_ms: 60000     # Redis 6.2+，应大于排队和处理总时长，消费端需幂等
       url: "redis://localhost:6379"
       group_name: rinfra-workers
 ```
 
+JetStream 发布时会将 `Nats-Expected-Stream` 设为配置的 `stream_name`，覆盖转发消息携带的旧值。通用接口接收消息时会移除该内部头。如果业务消息头无法由 SDK 解析，发布会返回 `MqPublishFailed`。若 subject 属于其他流，JetStream 会拒绝写入。
+
+持久拉取消费者须使用 `AckPolicy::Explicit` 逐条确认，并设置 `headers_only: false`。遇到 `All`、`None` 或仅返回消息头的消费者时，`subscribe` 会在拉取前返回 `MqSubscribeFailed`。拉取请求遵守消费者的 `max_batch`、`max_bytes` 和 `max_expires` 限制，复用时保留原配置和消费进度。仅需消息头或需要其他确认策略时可通过 `NatsBus::jetstream()` 使用原生 SDK。
+
+默认 WorkQueue 的 `Message.id` 仍为 `流名:流序号`。Limits 和 Interest 流会追加 `/消费者名`，避免重叠订阅相互确认。同一消费者收到重投时 ID 保持不变。每个总线最多保存 `max_pending_acks` 个确认句柄，达到上限时新消息等待空位。收到服务端确认后释放句柄，确认失败可在 `pending_ack_ttl_secs` 内重试。未知或过期的 ID 会返回错误。此 TTL 控制本地句柄的保留时间，JetStream 的 `AckWait` 独立控制重投。
+
+默认将 `events` 映射为 `rinfra.events`。`subject_prefix` 不带末尾的点，设为空字符串可直接使用原 subject，此时必须关闭 `create_stream`。两个创建开关可分别关闭。查不到既有 Stream 时启动失败，查不到兼容的持久拉取消费者或过滤条件不符时订阅失败。复用旧消费者时，名称为 `<consumer_group>-<topic>`，其中 topic 的点替换成短横线，过滤条件必须匹配完整 subject。自定义消息队列可设 `backend: none` 后由插件调用 `ctx.set_message_bus(...)`。
+
 ### plugins.ratelimit — 限流
+
+内存和 Redis 限流器可以同时启用。HTTP 中间件使用 `plugins.ratelimit.default` 指定的实例，未指定时优先使用可用的 Redis，其次是内存。可用 `ratelimiter_named()` 手动组合两层限流。Redis 默认固定窗口沿用原键名，通过 MULTI/EXEC 设置计数和过期时间。令牌桶使用独立的键、Redis 服务器时间和 Lua 脚本。切换算法时计数不共享。
 
 ```yaml
 plugins:
@@ -278,7 +322,8 @@ plugins:
       url: "redis://127.0.0.1:6379"
       requests_per_second: 100
       burst_size: 200
-      window_secs: 1
+      algorithm: fixed_window  # fixed_window | token_bucket
+      window_secs: 1           # 固定窗口长度或令牌桶最短保留时间
 ```
 
 ### plugins.crypto — 加密
@@ -312,6 +357,12 @@ plugins:
 
 ### plugins.timer — 定时器
 
+内置定时器使用 `engine: simple`。自定义插件可以在 `TimerEngineRegistry` 中按 `engine_name()` 注册自己的引擎并通过 `ctx.set(registry)` 发布。`state.timer()` 返回配置指定的实例。启用文件存储和审计时，`backend` 也必须匹配实际注册的 `store_name()` 和 `logger_name()`。
+
+内置定时器注册集群任务时会检查共享锁，`standalone` 模式也一样。使用 Redis 时，各实例应连接同一数据库并使用相同的键前缀。自定义共享锁需覆写 `DistributedLock::supports_cluster()` 并返回 `true`，默认值为 `false`。缺少锁或只配置了本地锁时，`schedule` 返回 `TimerInvalidSchedule`。节点任务无需配置锁。
+
+默认 ID 为任务名，可通过 `.cluster_id(...)` 指定稳定 ID。集群 Interval 按 Unix 时间对齐，Cron 和 Once 使用计划触发时间去重，Delay 按任务 ID 去重。每轮领取记录保留到 `lock_ttl` 到期，默认 300 秒。处理失败或节点崩溃后，这段时间内其他节点也会跳过该轮。TTL 应覆盖任务运行时长和节点延迟，业务处理器仍需保证幂等。同一引擎重复注册相同 ID 会取消旧任务。
+
 ```yaml
 plugins:
   timer:
@@ -338,13 +389,21 @@ plugins:
 plugins:
   http_client:
     enabled: false
+    circuit_breaker: {failure_threshold: 5, success_threshold: 2, open_duration_secs: 30}
     timeout_secs: 30
     user_agent: "rinfra/0.1.0"
     max_retries: 0             # 自动重试次数
+    max_response_bytes: 16777216  # 0 关闭限制，仍会完整缓冲响应
     retry_delay_ms: 500        # 重试间隔（毫秒）
 ```
 
-### plugins.config_watch — 配置热更新
+POST 和 PATCH 仅在请求携带非空 Idempotency-Key 时自动重试。上游需按该键去重。
+
+内置 HTTP 客户端默认按源站隔离熔断状态。可仅覆盖某个阈值，或用 `circuit_breaker: null` 关闭熔断。直接调用原生 `reqwest::Client` 时由宿主控制请求策略。
+
+### plugins.config_watch — 配置变更通知
+
+监听器应用环境变量覆盖并校验配置，然后通知注册的处理器。数据库、监听端口和鉴权等组件需重启才能应用新配置。
 
 ```yaml
 plugins:
@@ -388,8 +447,14 @@ plugins:
 ```yaml
 plugins:
   health:
-    enabled: true              # 提供 /healthz 和 /readyz 端点
+    enabled: true
+    path: /health
+    liveness_path: /healthz
+    readiness_path: /readyz
+    listeners: []
 ```
+
+空列表表示全部 HTTP 监听器。设置 `listeners: [internal]` 可限制在指定监听器。`enabled: false` 释放上述三个路径。启用时路径必须互不相同，监听器名称必须存在且协议为 HTTP。修改探针地址时同步更新认证白名单和部署探针。
 
 ### plugins.telemetry — OpenTelemetry
 
@@ -418,6 +483,8 @@ plugins:
 ```
 
 ### plugins.script — 脚本引擎
+
+内置 Python 和 JavaScript 需要 `script`。WASM 需提供自定义实现。
 
 ```yaml
 plugins:
@@ -513,13 +580,4 @@ WARN unknown config keys ignored (they have no effect) count=1 keys=plugins.net.
 
 ## Feature Flags
 
-某些插件需要开启对应的 Cargo feature：
-
-| Feature | 启用的能力 |
-|---------|----------|
-| `mysql` | MySQL Store |
-| `sqlite` | SQLite Store |
-| `nats` | NATS JetStream MQ |
-| `redis-mq` | Redis Streams MQ |
-| `telemetry` | OpenTelemetry tracing |
-| `cluster-etcd` | etcd 服务发现后端（`plugins.cluster.backend: etcd`） |
+见[功能表](plugins.zh-CN.md#cargo-features)和[宿主接入指南](embedding.zh-CN.md)。配置只控制已编译插件的启用状态。内置插件被替换后，由实际实现校验其专用设置。`Infrastructure` 跳过应用监听器与集群配置校验。

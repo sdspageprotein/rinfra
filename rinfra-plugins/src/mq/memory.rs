@@ -1,55 +1,70 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::Mutex;
 
 use async_trait::async_trait;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{Notify, mpsc};
 use tracing::debug;
 
 use rinfra_core::config::MemoryMqConfig;
 use rinfra_core::error::{AppError, ErrorCode};
 use rinfra_core::mq::{Message, MessageBus, MessageReceiver};
 
+#[derive(Default)]
+struct Subscribers {
+    senders: Vec<mpsc::Sender<Message>>,
+    next: usize,
+}
+
 pub struct InMemoryBus {
-    senders: Arc<Mutex<HashMap<String, Vec<mpsc::Sender<Message>>>>>,
+    topics: Mutex<Option<HashMap<String, Subscribers>>>,
+    stopped: Notify,
     capacity: usize,
-    round_robin: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 impl InMemoryBus {
     pub fn new(config: &MemoryMqConfig) -> Self {
         Self {
-            senders: Arc::new(Mutex::new(HashMap::new())),
+            topics: Mutex::new(Some(HashMap::new())),
+            stopped: Notify::new(),
             capacity: config.channel_capacity,
-            round_robin: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
+    pub(crate) fn stop(&self) {
+        // Drop the senders so receivers can drain already accepted messages.
+        self.topics.lock().unwrap().take();
+        self.stopped.notify_waiters();
+    }
+
     async fn do_publish(&self, msg: Message) -> Result<(), AppError> {
-        let topic = msg.topic.clone();
-        let mut senders = self.senders.lock().await;
-        let mut rr = self.round_robin.lock().await;
-
-        if let Some(topic_senders) = senders.get_mut(topic.as_str()) {
-            topic_senders.retain(|s| !s.is_closed());
-
-            if topic_senders.is_empty() {
-                debug!(topic = %topic, "no subscribers for topic, message dropped");
+        let closed = || AppError::new(ErrorCode::MqPublishFailed, "memory bus closed");
+        // Register before inspecting the map so a stop cannot be missed.
+        let stopped = self.stopped.notified();
+        // Reserve a round-robin turn under the lock. Only the chosen queue
+        // should apply backpressure while waiting for space.
+        let sender = {
+            let mut guard = self.topics.lock().unwrap();
+            let topics = guard.as_mut().ok_or_else(closed)?;
+            let Some(topic) = topics.get_mut(&msg.topic) else {
+                debug!(topic = %msg.topic, "no subscribers for topic, message dropped");
+                return Ok(());
+            };
+            topic.senders.retain(|s| !s.is_closed());
+            if topic.senders.is_empty() {
+                topics.remove(&msg.topic);
                 return Ok(());
             }
-
-            let idx = rr.entry(topic.clone()).or_insert(0);
-            *idx %= topic_senders.len();
-
-            topic_senders[*idx]
-                .send(msg)
-                .await
-                .map_err(|e| AppError::new(ErrorCode::MqPublishFailed, format!("failed to send message: {e}")))?;
-
-            *idx = (*idx + 1) % topic_senders.len();
-        } else {
-            debug!(topic = %topic, "no subscribers for topic, message dropped");
+            let index = topic.next % topic.senders.len();
+            topic.next = (index + 1) % topic.senders.len();
+            topic.senders[index].clone()
+        };
+        tokio::select! {
+            biased;
+            _ = stopped => Err(closed()),
+            result = sender.send(msg) => result.map_err(|e| {
+                AppError::new(ErrorCode::MqPublishFailed, format!("failed to send message: {e}"))
+            })
         }
-        Ok(())
     }
 }
 
@@ -76,10 +91,28 @@ impl MessageBus for InMemoryBus {
 
     async fn subscribe(&self, topic: &str) -> Result<MessageReceiver, AppError> {
         let (tx, rx) = mpsc::channel(self.capacity);
-        let mut senders = self.senders.lock().await;
-        senders.entry(topic.to_string()).or_default().push(tx);
+        self.topics
+            .lock()
+            .unwrap()
+            .as_mut()
+            .ok_or_else(|| AppError::new(ErrorCode::MqSubscribeFailed, "memory bus closed"))?
+            .entry(topic.to_string())
+            .or_default()
+            .senders
+            .push(tx);
         debug!(topic = topic, "new subscriber added");
-        Ok(MessageReceiver::new(Box::new(super::MpscMessageReceiver::new(rx))))
+        Ok(MessageReceiver::new(Box::new(
+            super::MpscMessageReceiver::new(rx),
+        )))
+    }
+
+    async fn close(&self) -> Result<(), AppError> {
+        self.stop();
+        Ok(())
+    }
+
+    async fn health_check(&self) -> Result<bool, AppError> {
+        Ok(self.topics.lock().unwrap().is_some())
     }
 }
 
@@ -157,6 +190,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn full_queue_does_not_block_other_topics_or_subscriptions() {
+        let bus = InMemoryBus::new(&MemoryMqConfig {
+            channel_capacity: 1,
+        });
+        let mut slow = bus.subscribe("slow").await.unwrap();
+        bus.publish("slow", vec![1]).await.unwrap();
+        let blocked = bus.publish("slow", vec![2]);
+        tokio::pin!(blocked);
+        assert!(futures_util::poll!(&mut blocked).is_pending());
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            let mut fast = bus.subscribe("fast").await.unwrap();
+            bus.publish("fast", vec![3]).await.unwrap();
+            assert_eq!(fast.recv().await.unwrap().payload, [3]);
+            assert_eq!(slow.recv().await.unwrap().payload, [1]);
+            blocked.await.unwrap();
+            assert_eq!(slow.recv().await.unwrap().payload, [2]);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopping_the_host_wakes_memory_receivers_and_blocked_publishers() {
+        let mut config = rinfra_core::RinfraConfig::default();
+        config.plugins.mq.backend = rinfra_core::config::MqBackend::Memory;
+        config.plugins.mq.memory.channel_capacity = 1;
+        let mut host = crate::Infrastructure::builder()
+            .config(config)
+            .build()
+            .await
+            .unwrap();
+        let state = host.state();
+        let bus = state.message_bus().unwrap();
+        let mut idle = bus.subscribe("idle").await.unwrap();
+        let mut busy = bus.subscribe("busy").await.unwrap();
+        bus.publish("busy", vec![1]).await.unwrap();
+        let send = bus.publish("busy", vec![2]);
+        tokio::pin!(send);
+        assert!(futures_util::poll!(&mut send).is_pending());
+        host.stop_accepting();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            assert!(idle.recv().await.is_none());
+            assert!(send.await.is_err());
+            assert_eq!(busy.recv().await.unwrap().payload, [1]);
+            assert!(busy.recv().await.is_none());
+        })
+        .await
+        .unwrap();
+        assert!(bus.subscribe("late").await.is_err());
+        assert!(!bus.health_check().await.unwrap());
+        host.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn test_independent_topics() {
         let bus = InMemoryBus::new(&test_config());
         let mut rx_a = bus.subscribe("topicA").await.unwrap();
@@ -184,8 +271,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_close_is_noop() {
+    async fn close_is_idempotent_and_rejects_publications() {
         let bus = InMemoryBus::new(&test_config());
         bus.close().await.unwrap();
+        bus.close().await.unwrap();
+        assert!(bus.publish("closed", vec![1]).await.is_err());
     }
 }

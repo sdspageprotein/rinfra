@@ -10,3 +10,8 @@ pub use connection::{CachedNodeList, ClusterConnection, ConnectionHandle, Connec
 pub use etcd::EtcdRegistry;
 pub use registry::ConnectedRegistry;
 pub use server::ClusterServer;
+
+/// Hostname used when advertising local listeners to peer nodes.
+pub fn local_hostname() -> Option<String> {
+    hostname::get().ok()?.into_string().ok()
+}

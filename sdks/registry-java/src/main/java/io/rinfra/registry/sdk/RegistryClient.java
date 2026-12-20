@@ -32,8 +32,6 @@ import java.util.Objects;
 import java.util.Random;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -44,14 +42,13 @@ public final class RegistryClient {
     private final Registration registration;
     private final ObjectMapper mapper = new ObjectMapper();
     private final BlockingQueue<JsonNode> inbox = new LinkedBlockingQueue<>();
-    private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+    private static final int MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
     private final AtomicReference<ConnectionState> state = new AtomicReference<>(ConnectionState.DISCONNECTED);
     private final Random random = new Random();
 
     private NioEventLoopGroup group;
     private volatile Channel channel;
     private volatile boolean running;
-    private volatile boolean authFailed;
     private volatile long reconnectDelaySeconds = 3;
 
     public RegistryClient(RegistryClientConfig config, Registration registration) {
@@ -64,7 +61,6 @@ public final class RegistryClient {
             return;
         }
         running = true;
-        authFailed = false;
         reconnectDelaySeconds = 3;
         group = new NioEventLoopGroup(1);
         connectAndRegister(true);
@@ -79,7 +75,7 @@ public final class RegistryClient {
             group.shutdownGracefully();
             group = null;
         }
-        scheduler.shutdownNow();
+        inbox.clear();
         state.set(ConnectionState.DISCONNECTED);
     }
 
@@ -99,8 +95,8 @@ public final class RegistryClient {
         return result;
     }
 
-    private void connectAndRegister(boolean initial) {
-        if (!running || authFailed) {
+    private synchronized void connectAndRegister(boolean initial) {
+        if (!running || channel != null) {
             return;
         }
         state.set(initial ? ConnectionState.CONNECTING : ConnectionState.RECONNECTING);
@@ -113,64 +109,83 @@ public final class RegistryClient {
                     @Override
                     protected void initChannel(SocketChannel ch) {
                         ChannelPipeline pipeline = ch.pipeline();
-                        pipeline.addLast(new LengthFieldBasedFrameDecoder(64 * 1024, 0, 4, 0, 4));
+                        pipeline.addLast(new LengthFieldBasedFrameDecoder(MAX_RESPONSE_BYTES + 4, 0, 4, 0, 4));
                         pipeline.addLast(new LengthFieldPrepender(4));
                         pipeline.addLast(new InboundHandler());
                     }
                 });
 
         ChannelFuture future = bootstrap.connect(hostPort.host(), hostPort.port());
+        channel = future.channel();
         future.addListener(f -> {
-            if (!f.isSuccess()) {
-                scheduleReconnect();
-                return;
-            }
-
-            channel = future.channel();
-            try {
-                state.set(ConnectionState.REGISTERING);
-                sendMessage(buildRegisterMessage());
-                JsonNode ack = awaitMessage("RegisterAck", config.registerTimeout());
-                boolean success = ack.path("success").asBoolean(false);
-                if (!success) {
-                    authFailed = true;
-                    running = false;
-                    String err = ack.path("error").isNull() ? "register rejected" : ack.path("error").asText();
-                    closeChannel();
-                    throw new IllegalStateException("register failed: " + err);
-                }
-                reconnectDelaySeconds = 3;
-                state.set(ConnectionState.CONNECTED);
-                schedulePing();
-            } catch (RuntimeException e) {
-                log.warn("register failed: {}", e.getMessage());
-                if (!authFailed) {
-                    scheduleReconnect();
-                }
+            if (f.isSuccess()) {
+                beginRegistration(future.channel());
+            } else {
+                disconnected(future.channel());
             }
         });
     }
 
-    private void schedulePing() {
-        long intervalMs = Math.max(500, config.pingInterval().toMillis());
-        scheduler.scheduleAtFixedRate(() -> {
-            if (!running || state.get() != ConnectionState.CONNECTED) {
-                return;
-            }
-            sendMessage(buildPingMessage());
-        }, intervalMs, intervalMs, TimeUnit.MILLISECONDS);
-    }
-
-    private void scheduleReconnect() {
-        if (!running || authFailed) {
+    private synchronized void beginRegistration(Channel ch) {
+        if (ch != channel || !running) {
             return;
         }
+        state.set(ConnectionState.REGISTERING);
+        sendMessage(buildRegisterMessage());
+        // The event loop must stay free to read RegisterAck and heartbeat frames.
+        ch.eventLoop().schedule(() -> {
+            if (ch == channel && state.get() == ConnectionState.REGISTERING) {
+                log.warn("register acknowledgement timed out");
+                ch.close();
+            }
+        }, config.registerTimeout().toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    private synchronized void registered(Channel ch, JsonNode ack, InboundHandler handler) {
+        if (ch != channel || state.get() != ConnectionState.REGISTERING) {
+            return;
+        }
+        if (!ack.path("success").asBoolean(false)) {
+            log.warn("register failed: {}", ack.path("error").asText("register rejected"));
+            closeChannel();
+            stop();
+            return;
+        }
+        reconnectDelaySeconds = 3;
+        state.set(ConnectionState.CONNECTED);
+        long intervalMs = Math.max(500, config.pingInterval().toMillis());
+        var ping = ch.eventLoop().scheduleWithFixedDelay(() -> {
+            if (ch == channel && state.get() == ConnectionState.CONNECTED) {
+                if (handler.unansweredPings >= 3) {
+                    ch.close();
+                    return;
+                }
+                handler.unansweredPings++;
+                sendMessage(ch, buildPingMessage());
+            }
+        }, intervalMs, intervalMs, TimeUnit.MILLISECONDS);
+        ch.closeFuture().addListener(f -> ping.cancel(false));
+    }
+
+    private synchronized void disconnected(Channel ch) {
+        if (channel != ch || !running) {
+            return;
+        }
+        channel = null;
+        inbox.clear();
         state.set(ConnectionState.RECONNECTING);
         long base = reconnectDelaySeconds;
         long jitter = Math.max(1, (long) (base * (0.1 + (0.1 * random.nextDouble()))));
         long delay = Math.min(30, base + jitter);
         reconnectDelaySeconds = Math.min(30, base * 2);
-        scheduler.schedule(() -> connectAndRegister(false), delay, TimeUnit.SECONDS);
+        NioEventLoopGroup owner = group;
+        owner.schedule(() -> {
+            synchronized (RegistryClient.this) {
+                if (owner == group) {
+                    connectAndRegister(false);
+                }
+            }
+        }, delay, TimeUnit.SECONDS);
     }
 
     private void ensureConnected() {
@@ -199,7 +214,10 @@ public final class RegistryClient {
     }
 
     private void sendMessage(JsonNode payload) {
-        Channel ch = channel;
+        sendMessage(channel, payload);
+    }
+
+    private void sendMessage(Channel ch, JsonNode payload) {
         if (ch == null || !ch.isActive()) {
             return;
         }
@@ -292,12 +310,22 @@ public final class RegistryClient {
     }
 
     private final class InboundHandler extends SimpleChannelInboundHandler<ByteBuf> {
+        private int unansweredPings;
+
         @Override
         protected void channelRead0(ChannelHandlerContext ctx, ByteBuf msg) throws Exception {
+            if (ctx.channel() != channel) {
+                return;
+            }
             String json = msg.toString(CharsetUtil.UTF_8);
             JsonNode root = mapper.readTree(json);
+            unansweredPings = 0;
+            if (root.has("RegisterAck")) {
+                registered(ctx.channel(), root.get("RegisterAck"), this);
+                return;
+            }
             if (root.isTextual() && "Ping".equals(root.asText())) {
-                sendMessage(buildPongMessage());
+                sendMessage(ctx.channel(), buildPongMessage());
                 return;
             }
             if (root.isTextual() && "Pong".equals(root.asText())) {
@@ -308,9 +336,7 @@ public final class RegistryClient {
 
         @Override
         public void channelInactive(ChannelHandlerContext ctx) {
-            if (running && !authFailed && state.get() != ConnectionState.STOPPING) {
-                scheduleReconnect();
-            }
+            disconnected(ctx.channel());
         }
 
         @Override

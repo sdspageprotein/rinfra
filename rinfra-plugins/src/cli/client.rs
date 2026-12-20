@@ -134,10 +134,10 @@ impl CliClient {
     }
 
     async fn post_json(&self, url: &str) -> Result<serde_json::Value, String> {
-        let mut req = self.http.post(url);
-        if !self.token.is_empty() {
-            req = req.bearer_auth(&self.token);
-        }
+        let token = std::env::var("RINFRA_ADMIN_TOKEN").map_err(|_| {
+            "set RINFRA_ADMIN_TOKEN to a root admin token for cache flush".to_owned()
+        })?;
+        let req = self.http.post(url).bearer_auth(token);
         let resp = req.send().await.map_err(|e| format!("connection failed: {e}"))?;
         let status = resp.status();
         let body = resp

@@ -2,7 +2,7 @@
 
 **A modular, plugin-driven backend infrastructure framework for Rust.**
 
-Batteries-included HTTP / TCP / WebSocket / gRPC services, 30+ built-in plugins, cluster management, and an Admin console — all declaratively configured via YAML, no code changes required.
+Use [Infrastructure](docs/embedding.md) to share existing pools and keep your own HTTP server and logging. Use `Application` to manage listeners and plugins together, or `run` for CLI integration.
 
 [**中文文档**](README.zh-CN.md)
 
@@ -17,10 +17,10 @@ Batteries-included HTTP / TCP / WebSocket / gRPC services, 30+ built-in plugins,
 | **Networking** | HTTP / TCP / WebSocket / gRPC / tRPC | Axum, Tonic |
 | **HTTP Middleware** | CORS, Auth, Rate-limit, Timeout, RequestId, Audit, i18n, OTel | Declarative config |
 | **TCP Middleware** | Audit, Custom | Programmatic injection |
-| **Database** | SQL Store + ORM (Repository pattern) | PostgreSQL, MySQL, SQLite |
+| **Database** | SQLx pools, generic SQL, optional Repository | PostgreSQL, MySQL, SQLite |
 | **Cache** | Single / Multi-level | Memory (Moka), Redis, L1+L2 |
 | **Message Queue** | Pub/Sub + Consumer groups | InMemory, NATS, Redis Streams |
-| **Rate Limiting** | Token bucket / Sliding window | Memory, Redis |
+| **Rate Limiting** | Token bucket / Fixed window | Memory, Redis |
 | **Encryption** | AES-256-GCM + Key rotation | Env / File / Rotating Provider |
 | **Distributed Lock** | try_acquire / acquire / extend | Memory, Redis (SET NX PX) |
 | **HTTP Client** | Timeout + Retry + Circuit breaker | Reqwest |
@@ -28,9 +28,9 @@ Batteries-included HTTP / TCP / WebSocket / gRPC services, 30+ built-in plugins,
 | **File Storage** | CRUD + Metadata | Local filesystem |
 | **Audit Log** | Automatic HTTP/TCP auditing | JSON Lines file |
 | **i18n** | Multi-language translation + HTTP error auto-translation | YAML files |
-| **Script Engine** | WASM sandbox / Python / JavaScript | Wasmtime, subprocess |
+| **Script Engine** | Python / JavaScript, custom plugin for WASM | Subprocesses |
 | **Observability** | Logging + Metrics + Tracing | Tracing, Prometheus, OTLP |
-| **Health Check** | /healthz + /readyz (dynamic probes) | Auto-aggregation |
+| **Health Check** | /health + /healthz + /readyz (dynamic probes) | Auto-aggregation |
 | **Hot Reload** | Config file change detection + audit notification | File polling |
 | **Cluster** | Master/Worker mode, node registration | TCP |
 | **Admin Panel** | System info, plugin management, cluster status | Vue 3 + Axum |
@@ -144,19 +144,15 @@ docker compose --profile cluster up -d
 
 ## Feature Flags
 
-| Feature | Enables |
-|---------|---------|
-| `mysql` | MySQL Store |
-| `sqlite` | SQLite Store |
-| `nats` | NATS JetStream MQ |
-| `redis-mq` | Redis Streams MQ |
-| `telemetry` | OpenTelemetry Tracing |
-| `cluster-etcd` | etcd service-discovery backend (`plugins.cluster.backend: etcd`) |
+The default set retains the CLI, runtime, HTTP/TCP, embedded cluster, logging, scripts and Repository. An existing app can enable just PostgreSQL.
 
 ```toml
 [dependencies]
-rinfra-plugins = { path = "rinfra-plugins", features = ["mysql", "telemetry"] }
+rinfra-core = { path = "rinfra-core", default-features = false }
+rinfra-plugins = { path = "rinfra-plugins", default-features = false, features = ["postgres"] }
 ```
+
+See [embedding and migration](docs/embedding.md) and the [feature table](docs/plugins.md#cargo-features).
 
 ## Documentation
 

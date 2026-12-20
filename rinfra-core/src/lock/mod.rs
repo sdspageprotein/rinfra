@@ -23,6 +23,12 @@ pub trait DistributedLock: Send + Sync + 'static {
     /// Backend name (e.g. `"memory"`, `"redis"`).
     fn lock_name(&self) -> &str;
 
+    /// Whether independent processes coordinate through the same lock backend.
+    /// Shared implementations opt in for cluster-scoped timer tasks.
+    fn supports_cluster(&self) -> bool {
+        false
+    }
+
     /// Try to acquire a lock without blocking.
     /// Returns `Some(handle)` on success, `None` if already held.
     async fn try_acquire(&self, key: &str, ttl_secs: u64) -> Result<Option<LockHandle>, AppError>;

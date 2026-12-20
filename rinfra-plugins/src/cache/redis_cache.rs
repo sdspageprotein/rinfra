@@ -21,10 +21,61 @@ impl RedisCache {
         }
     }
 
+    /// Physical Redis key for this cache namespace.
+    pub fn key(&self, key: &str) -> String {
+        if self.config.namespace.is_empty() {
+            key.to_owned()
+        } else {
+            format!("rinfra:cache:{}:{key}", self.config.namespace)
+        }
+    }
+
+    /// Share a host connection manager. Dropping this adapter only releases its clone.
+    pub fn from_connection(conn: redis::aio::ConnectionManager) -> Self {
+        Self {
+            config: Default::default(),
+            conn: RwLock::new(Some(conn)),
+        }
+    }
+
+    pub fn from_connection_with_config(
+        conn: redis::aio::ConnectionManager,
+        config: &RedisCacheConfig,
+    ) -> Result<Self, AppError> {
+        if !config
+            .namespace
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            return Err(AppError::new(
+                ErrorCode::InvalidArgument,
+                "invalid Redis cache namespace",
+            ));
+        }
+        Ok(Self {
+            config: config.clone(),
+            conn: RwLock::new(Some(conn)),
+        })
+    }
+
     pub async fn connect(&self) -> Result<(), AppError> {
+        if self.conn.read().await.is_some() {
+            return Ok(());
+        }
         if !self.config.enabled {
             info!("redis cache disabled, skipping connect");
             return Ok(());
+        }
+        if !self
+            .config
+            .namespace
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            return Err(AppError::new(
+                ErrorCode::InvalidArgument,
+                "invalid Redis cache namespace",
+            ));
         }
         let client = redis::Client::open(self.config.url.as_str()).map_err(|e| {
             AppError::new(
@@ -39,7 +90,7 @@ impl RedisCache {
             )
         })?;
         *self.conn.write().await = Some(mgr);
-        info!(url = %self.config.url, "redis cache connected");
+        info!("redis cache connected");
         Ok(())
     }
 
@@ -48,7 +99,9 @@ impl RedisCache {
         info!("redis cache connection closed");
     }
 
-    async fn get_conn(&self) -> Result<redis::aio::ConnectionManager, AppError> {
+    /// Clone the shared Redis connection manager. Raw commands bypass the
+    /// adapter's key formatting and policies. Avoid blocking commands here.
+    pub async fn connection(&self) -> Result<redis::aio::ConnectionManager, AppError> {
         self.conn
             .read()
             .await
@@ -60,8 +113,8 @@ impl RedisCache {
 #[async_trait]
 impl Cache for RedisCache {
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, AppError> {
-        let mut conn = self.get_conn().await?;
-        let result: Option<Vec<u8>> = conn.get(key).await.map_err(|e| {
+        let mut conn = self.connection().await?;
+        let result: Option<Vec<u8>> = conn.get(self.key(key)).await.map_err(|e| {
             AppError::new(ErrorCode::CacheGetFailed, format!("redis GET failed: {e}"))
         })?;
         let labels = [("backend", "redis")];
@@ -74,10 +127,10 @@ impl Cache for RedisCache {
     }
 
     async fn set(&self, key: &str, value: Vec<u8>) -> Result<(), AppError> {
-        let mut conn = self.get_conn().await?;
-        conn.set(key, value).await.map_err(|e| {
-            AppError::new(ErrorCode::CacheSetFailed, format!("redis SET failed: {e}"))
-        })
+        let mut conn = self.connection().await?;
+        conn.set(self.key(key), value)
+            .await
+            .map_err(|e| AppError::new(ErrorCode::CacheSetFailed, format!("redis SET failed: {e}")))
     }
 
     async fn set_with_ttl(
@@ -86,19 +139,23 @@ impl Cache for RedisCache {
         value: Vec<u8>,
         ttl: Duration,
     ) -> Result<(), AppError> {
-        let mut conn = self.get_conn().await?;
-        let ttl_secs = ttl.as_secs().max(1);
-        conn.set_ex(key, value, ttl_secs).await.map_err(|e| {
+        let mut conn = self.connection().await?;
+        if ttl.is_zero() {
+            return self.delete(key).await;
+        }
+        let ms = u64::try_from(ttl.as_millis().max(1))
+            .map_err(|_| AppError::new(ErrorCode::CacheSetFailed, "TTL too large"))?;
+        conn.pset_ex(self.key(key), value, ms).await.map_err(|e| {
             AppError::new(
                 ErrorCode::CacheSetFailed,
-                format!("redis SETEX failed: {e}"),
+                format!("redis PSETEX failed: {e}"),
             )
         })
     }
 
     async fn delete(&self, key: &str) -> Result<(), AppError> {
-        let mut conn = self.get_conn().await?;
-        conn.del(key).await.map_err(|e| {
+        let mut conn = self.connection().await?;
+        conn.del(self.key(key)).await.map_err(|e| {
             AppError::new(
                 ErrorCode::CacheDeleteFailed,
                 format!("redis DEL failed: {e}"),
@@ -106,9 +163,62 @@ impl Cache for RedisCache {
         })
     }
 
+    async fn get_with_ttl(
+        &self,
+        key: &str,
+    ) -> Result<Option<(Vec<u8>, Option<Duration>)>, AppError> {
+        let mut conn = self.connection().await?;
+        let key = self.key(key);
+        let start = std::time::Instant::now();
+        let (value, ms): (Option<Vec<u8>>, i64) = redis::pipe()
+            .atomic()
+            .cmd("GET")
+            .arg(&key)
+            .cmd("PTTL")
+            .arg(&key)
+            .query_async(&mut conn)
+            .await
+            .map_err(|e| AppError::new(ErrorCode::CacheGetFailed, e.to_string()))?;
+        let ttl =
+            (ms >= 0).then(|| Duration::from_millis(ms as u64).saturating_sub(start.elapsed()));
+        Ok(value.map(|v| (v, ttl)))
+    }
+
+    async fn clear(&self) -> Result<(), AppError> {
+        if self.config.namespace.is_empty() {
+            return Err(AppError::new(
+                ErrorCode::CacheDeleteFailed,
+                "configure a dedicated Redis cache namespace before clearing",
+            ));
+        }
+        let mut conn = self.connection().await?;
+        let pattern = self.key("*");
+        let mut cursor = 0u64;
+        let failed =
+            |e: redis::RedisError| AppError::new(ErrorCode::CacheDeleteFailed, e.to_string());
+        loop {
+            let (next, keys): (u64, Vec<Vec<u8>>) = redis::cmd("SCAN")
+                .arg(cursor)
+                .arg("MATCH")
+                .arg(&pattern)
+                .arg("COUNT")
+                .arg(256)
+                .query_async(&mut conn)
+                .await
+                .map_err(failed)?;
+            if !keys.is_empty() {
+                let _: usize = conn.del(keys).await.map_err(failed)?;
+            }
+            cursor = next;
+            if cursor == 0 {
+                return Ok(());
+            }
+        }
+    }
+
     async fn exists(&self, key: &str) -> Result<bool, AppError> {
-        let mut conn = self.get_conn().await?;
-        let result: bool = conn.exists(key).await.map_err(|e| {
+        let mut conn = self.connection().await?;
+        let result: bool = conn.exists(self.key(key)).await.map_err(|e| {
             AppError::new(
                 ErrorCode::CacheGetFailed,
                 format!("redis EXISTS failed: {e}"),
@@ -121,6 +231,16 @@ impl Cache for RedisCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn legacy_keys_are_preserved_and_unscoped_clear_is_refused() {
+        let cache = RedisCache::new(&Default::default());
+        assert_eq!(cache.key("key"), "key");
+        assert_eq!(
+            cache.clear().await.unwrap_err().code,
+            ErrorCode::CacheDeleteFailed
+        );
+    }
 
     #[tokio::test]
     async fn test_redis_cache_disabled_returns_ok_on_connect() {

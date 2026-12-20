@@ -1,21 +1,14 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-#[cfg(feature = "redis")]
-use rinfra_core::cache::Cache;
 #[cfg(feature = "crypto")]
 use rinfra_core::crypto::Crypto;
 use rinfra_core::crypto::{KeyProvider, VersionedKeyProvider};
-use rinfra_core::error::AppError;
-#[cfg(any(
-    feature = "postgres", feature = "mysql", feature = "sqlite",
-    feature = "redis", feature = "crypto",
-))]
-use rinfra_core::error::ErrorCode;
+use rinfra_core::config::RinfraConfig;
+use rinfra_core::error::{AppError, ErrorCode};
 use rinfra_core::plugin::{Plugin, PluginContext, PluginManifest};
-use rinfra_core::script::{ScriptEngine, ScriptEngineRegistry};
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
-use rinfra_core::store::{DbConnection, Store};
+use rinfra_core::store::Store;
 use rinfra_core::audit::AuditLogger;
 use rinfra_core::config::watch::ConfigWatcher;
 use rinfra_core::file_store::FileStore;
@@ -23,9 +16,6 @@ use rinfra_core::file_store::FileStore;
 use rinfra_core::http_client::HttpClient;
 use rinfra_core::i18n::I18n;
 use rinfra_core::lock::DistributedLock;
-use rinfra_core::mq::MessageBus;
-#[cfg(feature = "http-client")]
-use rinfra_core::resilience::{CircuitBreaker, CircuitBreakerConfig};
 #[cfg(feature = "timer")]
 use rinfra_core::timer::{TimerEngine, TimerEngineRegistry};
 use tracing::info;
@@ -45,13 +35,12 @@ use crate::codec::MsgpackCodec;
 use crate::codec::ProtobufCodec;
 #[cfg(feature = "crypto")]
 use crate::crypto::AesGcmCrypto;
-use crate::crypto::{EnvKeyProvider, FileKeyProvider, RotatingKeyProvider};
+use crate::crypto::{EnvKeyProvider, RotatingKeyProvider};
 use crate::mq::InMemoryBus;
 use crate::ratelimit::MemoryRateLimiter;
 #[cfg(feature = "redis")]
 use crate::ratelimit::RedisRateLimiter;
-use crate::script::{JsEngine, PythonEngine, WasmEngine};
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+#[cfg(feature = "postgres")]
 use crate::store::PostgresStore;
 #[cfg(feature = "mysql")]
 use crate::store::mysql::MysqlStore;
@@ -84,12 +73,21 @@ impl Plugin for MemoryCachePlugin {
     }
 
     async fn build(&self, ctx: &mut PluginContext) -> Result<(), AppError> {
-        let cfg = &ctx.config().plugins.cache.memory;
-        if !cfg.enabled {
+        let cfg = &ctx.config().plugins.cache;
+        if !cfg.memory.enabled {
             return Ok(());
         }
-        let cache = Arc::new(MemoryCache::new(cfg));
-        ctx.set_cache(cache);
+        let mut memory = cfg.memory.clone();
+        let multilevel_builtin = ctx
+            .get::<super::Selection>()
+            .map_or(cfg!(feature = "redis"), |s| s.contains("cache.multilevel"));
+        if multilevel_builtin && cfg.multilevel.enabled && !cfg.multilevel.isolated_l1 {
+            memory.max_capacity = cfg.multilevel.l1_max_capacity;
+            memory.ttl_secs = cfg.multilevel.l1_ttl_secs;
+        }
+        let cache = Arc::new(MemoryCache::new(&memory));
+        ctx.register_cache("memory", cache.clone())?;
+        ctx.set(cache);
         info!("initialized memory cache");
         Ok(())
     }
@@ -121,7 +119,12 @@ impl Plugin for RedisCachePlugin {
         if !cfg.enabled {
             return Ok(());
         }
-        let cache = Arc::new(RedisCache::new(cfg));
+        let cache = Arc::new(
+            match ctx.get_named::<redis::aio::ConnectionManager>("cache.redis") {
+                Some(conn) => RedisCache::from_connection_with_config(conn.clone(), cfg)?,
+                None => RedisCache::new(cfg),
+            },
+        );
         let c = cache.clone();
         if let Err(e) = cache.connect().await {
             if cfg.required {
@@ -131,19 +134,18 @@ impl Plugin for RedisCachePlugin {
                 ));
             }
             warn!(error = %e, "redis cache connect failed, continuing without redis");
+            return Ok(());
         }
-        let cache_dyn: Arc<dyn Cache> = cache;
-        ctx.add_health_checker(Arc::new(
-            crate::health::CacheHealthChecker::new("cache.redis", cache_dyn.clone()),
-        ));
-        ctx.set_cache(cache_dyn);
-        ctx.add_shutdown_hook(move || {
-            let c = c;
-            async move {
-                c.close().await;
-                Ok(())
-            }
+        ctx.add_shutdown_hook(move || async move {
+            c.close().await;
+            Ok(())
         });
+        ctx.register_cache("redis", cache.clone())?;
+        ctx.add_health_checker(Arc::new(crate::health::CacheHealthChecker::new(
+            "cache.redis",
+            cache.clone(),
+        )));
+        ctx.set(cache);
         info!("initialized redis cache");
         Ok(())
     }
@@ -158,11 +160,7 @@ pub struct MultilevelCachePlugin {
 impl MultilevelCachePlugin {
     pub fn new() -> Self {
         Self {
-            manifest: PluginManifest::new(
-                "cache.multilevel",
-                "0.1.0",
-                "Multi-level cache (L1+L2)",
-            ),
+            manifest: PluginManifest::new("cache.multilevel", "0.1.0", "Multi-level cache (L1+L2)"),
         }
     }
 }
@@ -179,36 +177,35 @@ impl Plugin for MultilevelCachePlugin {
         if !cfg.multilevel.enabled {
             return Ok(());
         }
-        let mem_cfg = &cfg.memory;
-        let redis_cfg = &cfg.redis;
-        if !mem_cfg.enabled || !redis_cfg.enabled {
-            tracing::warn!("multilevel cache requires both memory and redis to be enabled");
-            return Ok(());
-        }
-
-        let l1 = Arc::new(MemoryCache::new(mem_cfg));
-        let l2 = Arc::new(RedisCache::new(redis_cfg));
-        let l2_clone = l2.clone();
-        if let Err(e) = l2.connect().await {
-            tracing::warn!(error = %e, "redis cache connect failed for multilevel");
-        }
-
-        let ml = MultilevelCache::new(
-            l1 as Arc<dyn Cache>,
-            l2.clone() as Arc<dyn Cache>,
-        );
-        let ml_cache: Arc<dyn Cache> = Arc::new(ml);
-        ctx.add_health_checker(Arc::new(
-            crate::health::CacheHealthChecker::new("cache.multilevel", ml_cache.clone()),
-        ));
-        ctx.set_cache(ml_cache);
-        ctx.add_shutdown_hook(move || {
-            let c = l2_clone;
-            async move {
-                c.close().await;
-                Ok(())
+        // Compose the registered layers, including custom replacements.
+        // Each layer owns its health check and cleanup exactly once.
+        let l1: Arc<dyn rinfra_core::Cache> = if cfg.multilevel.isolated_l1 {
+            Arc::new(MemoryCache::new(&rinfra_core::config::MemoryCacheConfig {
+                enabled: true,
+                max_capacity: cfg.multilevel.l1_max_capacity,
+                ttl_secs: cfg.multilevel.l1_ttl_secs,
+            }))
+        } else {
+            ctx.cache_named("memory").cloned().ok_or_else(|| AppError::new(
+                ErrorCode::PluginInitFailed, "multilevel cache requires memory"
+            ))?
+        };
+        let Some(l2) = ctx.cache_named("redis") else {
+            if cfg.redis.required {
+                return Err(AppError::new(
+                    ErrorCode::PluginInitFailed,
+                    "multilevel cache requires redis",
+                ));
             }
-        });
+            warn!("redis unavailable, using memory cache only");
+            return Ok(());
+        };
+        let cache = Arc::new(
+            MultilevelCache::new(l1, l2.clone())
+                .with_l1_ttl(std::time::Duration::from_secs(cfg.multilevel.l1_ttl_secs)),
+        );
+        ctx.register_cache("multilevel", cache.clone())?;
+        ctx.set(cache);
         info!("initialized multilevel cache (L1=memory, L2=redis)");
         Ok(())
     }
@@ -218,12 +215,12 @@ impl Plugin for MultilevelCachePlugin {
 // Store plugin
 // ---------------------------------------------------------------------------
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+#[cfg(feature = "postgres")]
 pub struct PostgresStorePlugin {
     manifest: PluginManifest,
 }
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+#[cfg(feature = "postgres")]
 impl PostgresStorePlugin {
     pub fn new() -> Self {
         Self {
@@ -232,7 +229,7 @@ impl PostgresStorePlugin {
     }
 }
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+#[cfg(feature = "postgres")]
 #[async_trait]
 impl Plugin for PostgresStorePlugin {
     fn manifest(&self) -> &PluginManifest {
@@ -244,8 +241,17 @@ impl Plugin for PostgresStorePlugin {
         if !cfg.enabled {
             return Ok(());
         }
+        if ctx.db_named("postgres").is_some() {
+            return Ok(());
+        }
+        if let Some(pool) = ctx.get_named::<sqlx::PgPool>("postgres").cloned() {
+            return crate::store::register_store(
+                ctx,
+                "postgres",
+                Arc::new(PostgresStore::from_pool(pool)),
+            );
+        }
         let store = Arc::new(PostgresStore::new(cfg.clone()));
-        let s = store.clone();
         if let Err(e) = Store::connect(store.as_ref()).await {
             if cfg.required {
                 return Err(AppError::new(
@@ -254,16 +260,9 @@ impl Plugin for PostgresStorePlugin {
                 ));
             }
             warn!(error = %e, "postgres store connect failed, continuing without postgres");
+            return Ok(());
         }
-        ctx.set_store(store.clone() as Arc<dyn Store>);
-        ctx.set_db(store.clone() as Arc<dyn DbConnection>);
-        ctx.add_health_checker(Arc::new(
-            crate::health::StoreHealthChecker::new("store.postgres", store as Arc<dyn Store>),
-        ));
-        ctx.add_shutdown_hook(move || {
-            let s = s;
-            async move { s.disconnect().await }
-        });
+        crate::store::register_store(ctx, "postgres", store)?;
         info!("registered postgres store (Store + DbConnection)");
         Ok(())
     }
@@ -299,8 +298,17 @@ impl Plugin for MysqlStorePlugin {
         if !cfg.enabled {
             return Ok(());
         }
+        if ctx.db_named("mysql").is_some() {
+            return Ok(());
+        }
+        if let Some(pool) = ctx.get_named::<sqlx::MySqlPool>("mysql").cloned() {
+            return crate::store::register_store(
+                ctx,
+                "mysql",
+                Arc::new(MysqlStore::from_pool(pool)),
+            );
+        }
         let store = Arc::new(MysqlStore::new(cfg.clone()));
-        let s = store.clone();
         if let Err(e) = Store::connect(store.as_ref()).await {
             if cfg.required {
                 return Err(AppError::new(
@@ -309,16 +317,9 @@ impl Plugin for MysqlStorePlugin {
                 ));
             }
             warn!(error = %e, "mysql store connect failed, continuing without mysql");
+            return Ok(());
         }
-        ctx.set_store(store.clone() as Arc<dyn Store>);
-        ctx.set_db(store.clone() as Arc<dyn DbConnection>);
-        ctx.add_health_checker(Arc::new(
-            crate::health::StoreHealthChecker::new("store.mysql", store as Arc<dyn Store>),
-        ));
-        ctx.add_shutdown_hook(move || {
-            let s = s;
-            async move { s.disconnect().await }
-        });
+        crate::store::register_store(ctx, "mysql", store)?;
         info!("registered mysql store (Store + DbConnection)");
         Ok(())
     }
@@ -354,8 +355,17 @@ impl Plugin for SqliteStorePlugin {
         if !cfg.enabled {
             return Ok(());
         }
+        if ctx.db_named("sqlite").is_some() {
+            return Ok(());
+        }
+        if let Some(pool) = ctx.get_named::<sqlx::SqlitePool>("sqlite").cloned() {
+            return crate::store::register_store(
+                ctx,
+                "sqlite",
+                Arc::new(SqliteStore::from_pool(pool)),
+            );
+        }
         let store = Arc::new(SqliteStore::new(cfg.clone()));
-        let s = store.clone();
         if let Err(e) = Store::connect(store.as_ref()).await {
             if cfg.required {
                 return Err(AppError::new(
@@ -364,16 +374,9 @@ impl Plugin for SqliteStorePlugin {
                 ));
             }
             warn!(error = %e, "sqlite store connect failed, continuing without sqlite");
+            return Ok(());
         }
-        ctx.set_store(store.clone() as Arc<dyn Store>);
-        ctx.set_db(store.clone() as Arc<dyn DbConnection>);
-        ctx.add_health_checker(Arc::new(
-            crate::health::StoreHealthChecker::new("store.sqlite", store as Arc<dyn Store>),
-        ));
-        ctx.add_shutdown_hook(move || {
-            let s = s;
-            async move { s.disconnect().await }
-        });
+        crate::store::register_store(ctx, "sqlite", store)?;
         info!("registered sqlite store (Store + DbConnection)");
         Ok(())
     }
@@ -405,11 +408,15 @@ impl Plugin for InMemoryBusPlugin {
         if ctx.config().plugins.mq.backend != rinfra_core::config::MqBackend::Memory {
             return Ok(());
         }
-        let bus: Arc<dyn MessageBus> = Arc::new(InMemoryBus::new(&ctx.config().plugins.mq.memory));
-        ctx.add_health_checker(Arc::new(
-            crate::health::MessageBusHealthChecker::new("mq.memory", bus.clone()),
-        ));
-        ctx.set_message_bus(bus);
+        let bus = Arc::new(InMemoryBus::new(&ctx.config().plugins.mq.memory));
+        let intake = bus.clone();
+        ctx.add_stop_hook(move || intake.stop());
+        ctx.add_health_checker(Arc::new(crate::health::MessageBusHealthChecker::new(
+            "mq.memory",
+            bus.clone(),
+        )));
+        ctx.set_message_bus(bus.clone());
+        ctx.set(bus);
         info!("initialized in-memory message bus");
         Ok(())
     }
@@ -436,27 +443,43 @@ impl Plugin for NatsBusPlugin {
         &self.manifest
     }
 
+    fn validate(&self, config: &RinfraConfig) -> Result<(), AppError> {
+        if config.plugins.mq.backend == rinfra_core::config::MqBackend::Nats {
+            crate::mq::NatsBus::validate(&config.plugins.mq.nats)?;
+        }
+        Ok(())
+    }
+
     async fn build(&self, ctx: &mut PluginContext) -> Result<(), AppError> {
         if ctx.config().plugins.mq.backend != rinfra_core::config::MqBackend::Nats {
             return Ok(());
         }
         let nats_cfg = ctx.config().plugins.mq.nats.clone();
-        let bus: Arc<dyn MessageBus> = Arc::new(crate::mq::NatsBus::connect(&nats_cfg).await?);
-        ctx.add_health_checker(Arc::new(
-            crate::health::MessageBusHealthChecker::new("mq.nats", bus.clone()),
-        ));
-        ctx.set_message_bus(bus);
-        info!(url = %nats_cfg.url, stream = %nats_cfg.stream_name, "initialized NATS JetStream message bus");
+        let bus = Arc::new(match ctx.get_named::<async_nats::Client>("mq.nats") {
+            Some(client) => crate::mq::NatsBus::from_client(client.clone(), &nats_cfg).await?,
+            None => crate::mq::NatsBus::connect(&nats_cfg).await?,
+        });
+        let intake = bus.clone();
+        ctx.add_stop_hook(move || intake.stop_readers());
+        ctx.add_health_checker(Arc::new(crate::health::MessageBusHealthChecker::new(
+            "mq.nats",
+            bus.clone(),
+        )));
+        ctx.set_message_bus(bus.clone());
+        let cleanup = bus.clone();
+        ctx.add_shutdown_hook(move || async move { rinfra_core::MessageBus::close(cleanup.as_ref()).await });
+        ctx.set(bus);
+        info!(stream = %nats_cfg.stream_name, "initialized NATS JetStream message bus");
         Ok(())
     }
 }
 
-#[cfg(feature = "redis-mq")]
+#[cfg(feature = "redis-streams")]
 pub struct RedisStreamBusPlugin {
     manifest: PluginManifest,
 }
 
-#[cfg(feature = "redis-mq")]
+#[cfg(feature = "redis-streams")]
 impl RedisStreamBusPlugin {
     pub fn new() -> Self {
         Self {
@@ -465,7 +488,7 @@ impl RedisStreamBusPlugin {
     }
 }
 
-#[cfg(feature = "redis-mq")]
+#[cfg(feature = "redis-streams")]
 #[async_trait]
 impl Plugin for RedisStreamBusPlugin {
     fn manifest(&self) -> &PluginManifest {
@@ -477,12 +500,23 @@ impl Plugin for RedisStreamBusPlugin {
             return Ok(());
         }
         let rs_cfg = ctx.config().plugins.mq.redis_streams.clone();
-        let bus: Arc<dyn MessageBus> = Arc::new(crate::mq::RedisStreamBus::connect(&rs_cfg).await?);
-        ctx.add_health_checker(Arc::new(
-            crate::health::MessageBusHealthChecker::new("mq.redis_streams", bus.clone()),
-        ));
-        ctx.set_message_bus(bus);
-        info!(url = %rs_cfg.url, group = %rs_cfg.group_name, "initialized Redis Streams message bus");
+        let bus = Arc::new(match ctx.get_named::<redis::Client>("mq.redis_streams") {
+            Some(client) => crate::mq::RedisStreamBus::from_client(client.clone(), &rs_cfg).await?,
+            None => crate::mq::RedisStreamBus::connect(&rs_cfg).await?,
+        });
+        let intake = bus.clone();
+        ctx.add_stop_hook(move || intake.stop_readers());
+        let cleanup = bus.clone();
+        ctx.add_drain_hook(move || async move {
+            rinfra_core::MessageBus::close(cleanup.as_ref()).await
+        });
+        ctx.add_health_checker(Arc::new(crate::health::MessageBusHealthChecker::new(
+            "mq.redis_streams",
+            bus.clone(),
+        )));
+        ctx.set_message_bus(bus.clone());
+        ctx.set(bus);
+        info!(group = %rs_cfg.group_name, "initialized Redis Streams message bus");
         Ok(())
     }
 }
@@ -519,7 +553,8 @@ impl Plugin for MemoryRateLimiterPlugin {
             return Ok(());
         }
         let limiter = Arc::new(MemoryRateLimiter::new(cfg));
-        ctx.set_ratelimiter(limiter);
+        ctx.register_ratelimiter("memory", limiter.clone())?;
+        ctx.set(limiter);
         info!("initialized memory rate limiter");
         Ok(())
     }
@@ -698,7 +733,12 @@ impl Plugin for RedisRateLimiterPlugin {
         if !cfg.enabled {
             return Ok(());
         }
-        let limiter = Arc::new(RedisRateLimiter::new(cfg));
+        let limiter = Arc::new(
+            match ctx.get_named::<redis::aio::ConnectionManager>("ratelimit.redis") {
+                Some(conn) => RedisRateLimiter::from_connection_with_config(conn.clone(), cfg)?,
+                None => RedisRateLimiter::new(cfg),
+            },
+        );
         if let Err(e) = limiter.connect().await {
             if cfg.required {
                 return Err(AppError::new(
@@ -707,16 +747,15 @@ impl Plugin for RedisRateLimiterPlugin {
                 ));
             }
             warn!(error = %e, "redis rate limiter connect failed, continuing without it");
+            return Ok(());
         }
         let l = limiter.clone();
-        ctx.set_ratelimiter(limiter);
-        ctx.add_shutdown_hook(move || {
-            let l = l;
-            async move {
-                l.close().await;
-                Ok(())
-            }
+        ctx.add_shutdown_hook(move || async move {
+            l.close().await;
+            Ok(())
         });
+        ctx.register_ratelimiter("redis", limiter.clone())?;
+        ctx.set(limiter);
         info!("initialized redis rate limiter");
         Ok(())
     }
@@ -778,15 +817,18 @@ impl Plugin for FileKeyProviderPlugin {
         &self.manifest
     }
 
-    async fn build(&self, ctx: &mut PluginContext) -> Result<(), AppError> {
-        let cfg = &ctx.config().plugins.crypto.file;
-        if !cfg.enabled {
-            return Ok(());
+    fn validate(&self, config: &RinfraConfig) -> Result<(), AppError> {
+        if config.plugins.crypto.file.enabled {
+            return Err(AppError::new(
+                ErrorCode::ConfigValidationFailed,
+                "plugins.crypto.file is not implemented by the built-in plugin",
+            ));
         }
-        let provider: Arc<dyn KeyProvider> = Arc::new(FileKeyProvider::new(cfg));
-        ctx.set(provider);
-        info!("registered file key provider");
         Ok(())
+    }
+
+    async fn build(&self, ctx: &mut PluginContext) -> Result<(), AppError> {
+        self.validate(ctx.config())
     }
 }
 
@@ -874,111 +916,11 @@ impl Plugin for AesGcmCryptoPlugin {
 // Script plugins (all engines share a ScriptEngineRegistry)
 // ---------------------------------------------------------------------------
 
-/// Helper: get or create the shared `ScriptEngineRegistry` in `PluginContext`.
-fn ensure_script_registry(ctx: &mut PluginContext) {
-    if ctx.get::<ScriptEngineRegistry>().is_none() {
-        ctx.set(ScriptEngineRegistry::new());
-    }
-}
-
-pub struct WasmScriptPlugin {
-    manifest: PluginManifest,
-}
-
-impl WasmScriptPlugin {
-    pub fn new() -> Self {
-        Self {
-            manifest: PluginManifest::new("script.wasm", "0.1.0", "WASM script engine"),
-        }
-    }
-}
-
-#[async_trait]
-impl Plugin for WasmScriptPlugin {
-    fn manifest(&self) -> &PluginManifest {
-        &self.manifest
-    }
-
-    async fn build(&self, ctx: &mut PluginContext) -> Result<(), AppError> {
-        let cfg = ctx.config().plugins.script.wasm.clone();
-        if !cfg.enabled {
-            return Ok(());
-        }
-        ensure_script_registry(ctx);
-        let engine: Arc<dyn ScriptEngine> = Arc::new(WasmEngine::new(cfg));
-        ctx.get_mut::<ScriptEngineRegistry>()
-            .unwrap()
-            .register(engine)?;
-        info!("initialized WASM script engine");
-        Ok(())
-    }
-}
-
-pub struct PythonScriptPlugin {
-    manifest: PluginManifest,
-}
-
-impl PythonScriptPlugin {
-    pub fn new() -> Self {
-        Self {
-            manifest: PluginManifest::new("script.python", "0.1.0", "Python script engine"),
-        }
-    }
-}
-
-#[async_trait]
-impl Plugin for PythonScriptPlugin {
-    fn manifest(&self) -> &PluginManifest {
-        &self.manifest
-    }
-
-    async fn build(&self, ctx: &mut PluginContext) -> Result<(), AppError> {
-        let cfg = ctx.config().plugins.script.python.clone();
-        if !cfg.enabled {
-            return Ok(());
-        }
-        ensure_script_registry(ctx);
-        let engine: Arc<dyn ScriptEngine> = Arc::new(PythonEngine::new(cfg));
-        ctx.get_mut::<ScriptEngineRegistry>()
-            .unwrap()
-            .register(engine)?;
-        info!("initialized Python script engine");
-        Ok(())
-    }
-}
-
-pub struct JsScriptPlugin {
-    manifest: PluginManifest,
-}
-
-impl JsScriptPlugin {
-    pub fn new() -> Self {
-        Self {
-            manifest: PluginManifest::new("script.js", "0.1.0", "JavaScript script engine"),
-        }
-    }
-}
-
-#[async_trait]
-impl Plugin for JsScriptPlugin {
-    fn manifest(&self) -> &PluginManifest {
-        &self.manifest
-    }
-
-    async fn build(&self, ctx: &mut PluginContext) -> Result<(), AppError> {
-        let cfg = ctx.config().plugins.script.js.clone();
-        if !cfg.enabled {
-            return Ok(());
-        }
-        ensure_script_registry(ctx);
-        let engine: Arc<dyn ScriptEngine> = Arc::new(JsEngine::new(cfg));
-        ctx.get_mut::<ScriptEngineRegistry>()
-            .unwrap()
-            .register(engine)?;
-        info!("initialized JavaScript script engine");
-        Ok(())
-    }
-}
+#[cfg(feature = "script")]
+#[path = "scripts.rs"]
+mod scripts;
+#[cfg(feature = "script")]
+pub use scripts::*;
 
 // ---------------------------------------------------------------------------
 // Timer
@@ -1014,16 +956,31 @@ impl Plugin for SimpleTimerPlugin {
 
     async fn build(&self, ctx: &mut PluginContext) -> Result<(), AppError> {
         let cfg = ctx.config().plugins.timer.clone();
-        if !cfg.enabled {
+        if !cfg.enabled || cfg.engine != "simple" {
             return Ok(());
         }
         ensure_timer_registry(ctx);
-        let mut engine = crate::timer::SimpleTimerEngine::new(&cfg.simple);
+        let timeout = ctx.config().runtime.shutdown.component_timeout_secs;
+        let mut engine = crate::timer::SimpleTimerEngine::new(&cfg.simple)
+            .with_shutdown_timeout(std::time::Duration::from_secs(timeout));
+        if let Some(gate) = ctx.get::<crate::timer::StartupGate>() {
+            engine = engine.with_startup_gate(gate.clone());
+        }
         if let Some(lock) = ctx.get::<Arc<dyn DistributedLock>>() {
             engine = engine.with_lock(lock.clone());
-            info!("timer engine integrated with distributed lock for cluster-safe scheduling");
         }
-        let engine: Arc<dyn TimerEngine> = Arc::new(engine);
+        let engine = Arc::new(engine);
+        ctx.set(engine.clone());
+        let intake = engine.clone();
+        ctx.add_stop_hook(move || intake.stop_scheduling());
+        let cleanup = engine.clone();
+        // If run() is dropped there is no drain phase. Dropping the uncalled
+        // hook must still cancel in-flight managed handlers.
+        let abort = engine.managed_abort_guard();
+        ctx.add_drain_hook(move || async move {
+            let _abort = abort;
+            cleanup.shutdown().await
+        });
         ctx.get_mut::<TimerEngineRegistry>()
             .unwrap()
             .register(engine)?;
@@ -1060,11 +1017,11 @@ impl Plugin for LocalFileStorePlugin {
 
     async fn build(&self, ctx: &mut PluginContext) -> Result<(), AppError> {
         let cfg = ctx.config().plugins.file_store.clone();
-        if !cfg.enabled {
+        if !cfg.enabled || cfg.backend != "local" {
             return Ok(());
         }
-        let store: Arc<dyn FileStore> =
-            Arc::new(crate::file_store::LocalFileStore::new(&cfg.local.root_dir));
+        let store = Arc::new(crate::file_store::LocalFileStore::new(&cfg.local.root_dir));
+        ctx.set::<Arc<dyn FileStore>>(store.clone());
         ctx.set(store);
         info!(root_dir = %cfg.local.root_dir, "initialized local file store");
         Ok(())
@@ -1096,19 +1053,36 @@ impl Plugin for HttpClientPlugin {
         &self.manifest
     }
 
+    fn validate(&self, config: &RinfraConfig) -> Result<(), AppError> {
+        let cfg = &config.plugins.http_client;
+        if cfg.enabled
+            && cfg.circuit_breaker.as_ref().is_some_and(|p| {
+                p.failure_threshold == 0 || p.success_threshold == 0 || p.open_duration_secs == 0
+            })
+        {
+            return Err(AppError::new(
+                ErrorCode::ConfigValidationFailed,
+                "circuit breaker thresholds and duration must be positive",
+            ));
+        }
+        Ok(())
+    }
+
     async fn build(&self, ctx: &mut PluginContext) -> Result<(), AppError> {
         let cfg = ctx.config().plugins.http_client.clone();
         if !cfg.enabled {
             return Ok(());
         }
-        let mut reqwest_client = crate::http_client::ReqwestHttpClient::new(&cfg)?;
-        let breaker = Arc::new(CircuitBreaker::new(
-            "http_client",
-            CircuitBreakerConfig::default(),
-        ));
-        reqwest_client = reqwest_client.with_circuit_breaker(breaker);
-        info!("HTTP client integrated with circuit breaker");
-        let client: Arc<dyn HttpClient> = Arc::new(reqwest_client);
+        use crate::http_client::ReqwestHttpClient;
+        let mut reqwest_client = match ctx.get_named::<reqwest::Client>("http_client") {
+            Some(client) => ReqwestHttpClient::from_client_with_config(client.clone(), &cfg),
+            None => ReqwestHttpClient::new(&cfg)?,
+        };
+        if let Some(policy) = cfg.circuit_breaker {
+            reqwest_client = reqwest_client.with_origin_breakers(policy);
+        }
+        let client = Arc::new(reqwest_client);
+        ctx.set::<Arc<dyn HttpClient>>(client.clone());
         ctx.set(client);
         info!(
             timeout_secs = cfg.timeout_secs,
@@ -1141,6 +1115,19 @@ impl Plugin for LockPlugin {
         &self.manifest
     }
 
+    fn validate(&self, config: &RinfraConfig) -> Result<(), AppError> {
+        let lock = &config.plugins.lock;
+        if lock.enabled && !(lock.backend == "memory"
+            || (lock.backend == "redis" && cfg!(feature = "redis")))
+        {
+            return Err(AppError::new(
+                ErrorCode::ConfigValidationFailed,
+                format!("unavailable plugins.lock.backend '{}'", lock.backend),
+            ));
+        }
+        Ok(())
+    }
+
     async fn build(&self, ctx: &mut PluginContext) -> Result<(), AppError> {
         let cfg = ctx.config().plugins.lock.clone();
         if !cfg.enabled {
@@ -1150,14 +1137,31 @@ impl Plugin for LockPlugin {
         let lock: Arc<dyn DistributedLock> = match cfg.backend.as_str() {
             #[cfg(feature = "redis")]
             "redis" => {
-                let redis_lock = crate::lock::RedisLock::new(&cfg.redis);
+                let redis_lock = match ctx.get_named::<redis::aio::ConnectionManager>("lock.redis")
+                {
+                    Some(conn) => crate::lock::RedisLock::from_connection_with_config(
+                        conn.clone(),
+                        &cfg.redis,
+                    ),
+                    None => crate::lock::RedisLock::new(&cfg.redis),
+                };
                 redis_lock.connect().await?;
-                info!(url = %cfg.redis.url, "initialized redis distributed lock");
-                Arc::new(redis_lock)
+                info!("initialized redis distributed lock");
+                let lock = Arc::new(redis_lock);
+                ctx.set(lock.clone());
+                lock
+            }
+            "memory" => {
+                info!("initialized in-memory distributed lock");
+                let lock = Arc::new(crate::lock::InMemoryLock::new());
+                ctx.set(lock.clone());
+                lock
             }
             _ => {
-                info!("initialized in-memory distributed lock");
-                Arc::new(crate::lock::InMemoryLock::new())
+                return Err(AppError::new(
+                    rinfra_core::error::ErrorCode::PluginInitFailed,
+                    format!("unavailable lock backend '{}'", cfg.backend),
+                ));
             }
         };
 
@@ -1177,7 +1181,11 @@ pub struct ConfigWatchPlugin {
 impl ConfigWatchPlugin {
     pub fn new() -> Self {
         Self {
-            manifest: PluginManifest::new("config_watch", "0.1.0", "Config file hot-reload"),
+            manifest: PluginManifest::new(
+                "config_watch",
+                "0.1.0",
+                "Validated configuration change notifications",
+            ),
         }
     }
 }
@@ -1195,14 +1203,12 @@ impl Plugin for ConfigWatchPlugin {
         }
 
         let config_path = ctx.config().config_path.clone();
-        let watcher = Arc::new(crate::config_watch::FileConfigWatcher::new(
-            config_path,
-            cfg.poll_interval_secs,
-        ));
+        let watcher = Arc::new(
+            crate::config_watch::FileConfigWatcher::new(config_path, cfg.poll_interval_secs)
+                .with_selection(ctx.get::<super::Selection>().cloned()),
+        );
 
-        watcher.add_handler(Arc::new(
-            crate::config_watch::LogConfigReloadHandler,
-        ));
+        watcher.add_handler(Arc::new(crate::config_watch::LogConfigReloadHandler));
 
         if let Some(audit) = ctx.get::<Arc<dyn AuditLogger>>() {
             watcher.add_handler(Arc::new(
@@ -1213,6 +1219,9 @@ impl Plugin for ConfigWatchPlugin {
 
         watcher.start().await?;
 
+        let cleanup = watcher.clone();
+        ctx.add_stop_hook(move || cleanup.stop_polling());
+        ctx.set(watcher.clone());
         let w: Arc<dyn ConfigWatcher> = watcher;
         ctx.set(w);
         info!(
@@ -1247,11 +1256,11 @@ impl Plugin for FileAuditPlugin {
 
     async fn build(&self, ctx: &mut PluginContext) -> Result<(), AppError> {
         let cfg = ctx.config().plugins.audit.clone();
-        if !cfg.enabled {
+        if !cfg.enabled || cfg.backend != "file" {
             return Ok(());
         }
-        let logger: Arc<dyn AuditLogger> =
-            Arc::new(crate::audit::FileAuditLogger::new(&cfg.file.path));
+        let logger = Arc::new(crate::audit::FileAuditLogger::new(&cfg.file.path));
+        ctx.set::<Arc<dyn AuditLogger>>(logger.clone());
         ctx.set(logger);
         info!(path = %cfg.file.path, "initialized file audit logger");
         Ok(())
@@ -1285,8 +1294,8 @@ impl Plugin for I18nPlugin {
         if !cfg.enabled {
             return Ok(());
         }
-        let i18n: Arc<dyn I18n> =
-            Arc::new(crate::i18n::FileI18n::load(&cfg.dir, &cfg.default_locale)?);
+        let i18n = Arc::new(crate::i18n::FileI18n::load(&cfg.dir, &cfg.default_locale)?);
+        ctx.set::<Arc<dyn I18n>>(i18n.clone());
         ctx.set(i18n);
         info!(dir = %cfg.dir, default = %cfg.default_locale, "initialized i18n");
         Ok(())
@@ -1317,11 +1326,11 @@ pub fn builtin_plugins() -> Vec<Box<dyn Plugin>> {
     plugins.push(Box::new(InMemoryBusPlugin::new()));
     #[cfg(feature = "nats")]
     plugins.push(Box::new(NatsBusPlugin::new()));
-    #[cfg(feature = "redis-mq")]
+    #[cfg(feature = "redis-streams")]
     plugins.push(Box::new(RedisStreamBusPlugin::new()));
 
     // Store
-    #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite"))]
+    #[cfg(feature = "postgres")]
     plugins.push(Box::new(PostgresStorePlugin::new()));
     #[cfg(feature = "mysql")]
     plugins.push(Box::new(MysqlStorePlugin::new()));
@@ -1341,13 +1350,17 @@ pub fn builtin_plugins() -> Vec<Box<dyn Plugin>> {
     plugins.push(Box::new(AesGcmCryptoPlugin::new()));
 
     // Script engines
+    #[cfg(feature = "script")]
     plugins.push(Box::new(WasmScriptPlugin::new()));
+    #[cfg(feature = "script")]
     plugins.push(Box::new(PythonScriptPlugin::new()));
+    #[cfg(feature = "script")]
     plugins.push(Box::new(JsScriptPlugin::new()));
 
     // Network servers
     #[cfg(feature = "grpc")]
     plugins.push(Box::new(GrpcPlugin::new()));
+    #[cfg(feature = "tcp-server")]
     plugins.push(Box::new(TrpcPlugin::new()));
 
     // FileStore
@@ -1381,6 +1394,89 @@ mod tests {
     use super::*;
     use rinfra_core::config::RinfraConfig;
 
+    #[cfg(feature = "timer")]
+    #[tokio::test]
+    async fn timer_drains_before_later_plugin_releases_resources() {
+        use crate::timer::SimpleTimerEngine;
+        use rinfra_core::timer::{TimerHandler, TimerSchedule, TimerTask};
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+
+        #[derive(Default)]
+        struct Job {
+            started: CancellationToken,
+            stopping: CancellationToken,
+            finished: CancellationToken,
+        }
+
+        #[async_trait]
+        impl TimerHandler for Job {
+            async fn handle(&self, _: &TimerTask) -> Result<(), AppError> {
+                self.started.cancel();
+                self.stopping.cancelled().await;
+                self.finished.cancel();
+                Ok(())
+            }
+        }
+
+        struct Business(PluginManifest, Arc<Job>);
+
+        #[async_trait]
+        impl Plugin for Business {
+            fn manifest(&self) -> &PluginManifest {
+                &self.0
+            }
+
+            async fn build(&self, ctx: &mut PluginContext) -> Result<(), AppError> {
+                let job = self.1.clone();
+                ctx.add_stop_hook(move || job.stopping.cancel());
+                let job = self.1.clone();
+                ctx.add_shutdown_hook(move || async move {
+                    assert!(job.finished.is_cancelled());
+                    Ok(())
+                });
+                let engine = ctx.get::<Arc<SimpleTimerEngine>>().unwrap().clone();
+                let task = TimerTask::new("settle", TimerSchedule::Delay { secs: 0 }, vec![]);
+                engine.schedule(task, self.1.clone()).await
+            }
+
+            async fn shutdown(&self) -> Result<(), AppError> {
+                assert!(self.1.finished.is_cancelled());
+                Ok(())
+            }
+        }
+
+        let job = Arc::new(Job::default());
+        let mut config = RinfraConfig::default();
+        config.plugins.timer.enabled = true;
+        let mut ctx = PluginContext::new(config);
+        let mut registry = rinfra_core::PluginRegistry::new();
+        registry
+            .build_owned(
+                vec![
+                    Box::new(SimpleTimerPlugin::new()),
+                    Box::new(Business(
+                        PluginManifest::new("billing", "1", ""),
+                        job.clone(),
+                    )),
+                ],
+                &mut ctx,
+            )
+            .await
+            .unwrap();
+        let deadline = Duration::from_secs(2);
+        tokio::time::timeout(deadline, job.started.cancelled())
+            .await
+            .unwrap();
+        registry.stop_accepting();
+        let engine = ctx.get::<Arc<SimpleTimerEngine>>().unwrap();
+        let extra = TimerTask::new("late", TimerSchedule::Delay { secs: 0 }, vec![]);
+        assert!(engine.schedule(extra, job.clone()).await.is_err());
+        registry.shutdown_all(deadline).await.unwrap();
+        assert!(job.finished.is_cancelled());
+    }
+
+    #[cfg(feature = "memory-cache")]
     #[tokio::test]
     async fn test_memory_cache_plugin_disabled() {
         let mut cfg = RinfraConfig::default();
@@ -1391,6 +1487,7 @@ mod tests {
         assert!(state.cache().is_none());
     }
 
+    #[cfg(feature = "memory-cache")]
     #[tokio::test]
     async fn test_memory_cache_plugin_enabled() {
         let mut cfg = RinfraConfig::default();
@@ -1405,12 +1502,16 @@ mod tests {
     async fn test_codec_plugins_register() {
         let mut ctx = PluginContext::new(RinfraConfig::default());
         JsonCodecPlugin::new().build(&mut ctx).await.unwrap();
+        #[cfg(feature = "codec-msgpack")]
         MsgpackCodecPlugin::new().build(&mut ctx).await.unwrap();
+        #[cfg(feature = "codec-protobuf")]
         ProtobufCodecPlugin::new().build(&mut ctx).await.unwrap();
         let (state, _) = ctx.into_app_parts();
         let codecs = state.codecs().unwrap();
         assert!(codecs.get_by_name("json").is_some());
+        #[cfg(feature = "codec-msgpack")]
         assert!(codecs.get_by_name("msgpack").is_some());
+        #[cfg(feature = "codec-protobuf")]
         assert!(codecs.get_by_name("protobuf").is_some());
     }
 
@@ -1443,8 +1544,11 @@ mod tests {
     }
 
     #[test]
-    fn test_builtin_plugins_nonempty() {
-        let plugins = builtin_plugins();
-        assert!(!plugins.is_empty());
+    fn json_codec_is_available_without_scripting() {
+        assert!(
+            builtin_plugins()
+                .iter()
+                .any(|p| p.manifest().name == "codec.json")
+        );
     }
 }

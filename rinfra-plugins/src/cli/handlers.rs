@@ -53,6 +53,12 @@ fn collect_enabled(config: &RinfraConfig) -> Vec<String> {
     if config.plugins.store.postgres.enabled {
         enabled.push("store.postgres".into());
     }
+    if config.plugins.store.mysql.enabled {
+        enabled.push("store.mysql".into());
+    }
+    if config.plugins.store.sqlite.enabled {
+        enabled.push("store.sqlite".into());
+    }
     if config.plugins.cache.memory.enabled {
         enabled.push("cache.memory".into());
     }
@@ -139,7 +145,18 @@ struct ValidateResult {
 }
 
 pub fn handle_config_validate(config_path: &str, format: OutputFormat) {
-    let result = match load_config(config_path) {
+    validate_with_plugins(config_path, format, Vec::new(), Vec::new());
+}
+
+pub(super) fn validate_with_plugins(
+    config_path: &str,
+    format: OutputFormat,
+    plugins: Vec<Box<dyn rinfra_core::Plugin>>,
+    replacements: Vec<Box<dyn rinfra_core::Plugin>>,
+) {
+    let result = match load_config(config_path)
+        .and_then(|cfg| crate::plugin::configured_plugins(&cfg, plugins, replacements))
+    {
         Ok(_) => ValidateResult {
             valid: true,
             message: "configuration is valid".into(),
@@ -217,6 +234,8 @@ pub fn handle_plugin_list(config_path: &str, format: OutputFormat) {
             "storage",
             config.plugins.store.postgres.enabled,
         ),
+        ("store.mysql", "storage", config.plugins.store.mysql.enabled),
+        ("store.sqlite", "storage", config.plugins.store.sqlite.enabled),
         (
             "cache.memory",
             "cache",

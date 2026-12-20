@@ -1,3 +1,4 @@
+#![cfg(feature = "cluster")]
 //! Wire-level backward compatibility between mixed-version cluster peers.
 //!
 //! Both peers under test are driven with hand-written frames that match what a

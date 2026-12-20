@@ -47,7 +47,28 @@ impl RedisLock {
         }
     }
 
+    /// Share a host connection manager. Dropping this adapter only releases its clone.
+    pub fn from_connection(conn: redis::aio::ConnectionManager) -> Self {
+        Self {
+            config: Default::default(),
+            conn: RwLock::new(Some(conn)),
+        }
+    }
+
+    pub fn from_connection_with_config(
+        conn: redis::aio::ConnectionManager,
+        config: &RedisLockConfig,
+    ) -> Self {
+        Self {
+            config: config.clone(),
+            conn: RwLock::new(Some(conn)),
+        }
+    }
+
     pub async fn connect(&self) -> Result<(), AppError> {
+        if self.conn.read().await.is_some() {
+            return Ok(());
+        }
         let client = redis::Client::open(self.config.url.as_str()).map_err(|e| {
             AppError::new(
                 ErrorCode::LockAcquireFailed,
@@ -63,11 +84,13 @@ impl RedisLock {
                 )
             })?;
         *self.conn.write().await = Some(mgr);
-        info!(url = %self.config.url, "redis lock connected");
+        info!("redis lock connected");
         Ok(())
     }
 
-    async fn get_conn(&self) -> Result<redis::aio::ConnectionManager, AppError> {
+    /// Clone the shared Redis connection manager. Raw commands bypass the
+    /// adapter's key formatting and policies. Avoid blocking commands here.
+    pub async fn connection(&self) -> Result<redis::aio::ConnectionManager, AppError> {
         self.conn
             .read()
             .await
@@ -93,8 +116,12 @@ impl DistributedLock for RedisLock {
         "redis"
     }
 
+    fn supports_cluster(&self) -> bool {
+        true
+    }
+
     async fn try_acquire(&self, key: &str, ttl_secs: u64) -> Result<Option<LockHandle>, AppError> {
-        let mut conn = self.get_conn().await?;
+        let mut conn = self.connection().await?;
         let full_key = self.full_key(key);
         let token = Uuid::new_v4().to_string();
 
@@ -133,8 +160,7 @@ impl DistributedLock for RedisLock {
         ttl_secs: u64,
         wait_timeout_secs: u64,
     ) -> Result<LockHandle, AppError> {
-        let deadline =
-            tokio::time::Instant::now() + Duration::from_secs(wait_timeout_secs);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_timeout_secs);
         let poll_interval = Duration::from_millis(50).min(Duration::from_secs(wait_timeout_secs));
 
         loop {
@@ -154,7 +180,7 @@ impl DistributedLock for RedisLock {
     }
 
     async fn release(&self, handle: &LockHandle) -> Result<bool, AppError> {
-        let mut conn = self.get_conn().await?;
+        let mut conn = self.connection().await?;
         let full_key = self.full_key(&handle.key);
 
         let result: i32 = redis::Script::new(RELEASE_SCRIPT)
@@ -173,7 +199,7 @@ impl DistributedLock for RedisLock {
     }
 
     async fn extend(&self, handle: &LockHandle, ttl_secs: u64) -> Result<bool, AppError> {
-        let mut conn = self.get_conn().await?;
+        let mut conn = self.connection().await?;
         let full_key = self.full_key(&handle.key);
 
         let result: i32 = redis::Script::new(EXTEND_SCRIPT)

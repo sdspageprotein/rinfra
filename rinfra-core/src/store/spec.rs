@@ -1,10 +1,48 @@
-use super::DbValue;
+use super::{DbValue, SqlDialect};
+use crate::error::{AppError, ErrorCode};
+
+pub fn is_column_name(field: &str) -> bool {
+    field.split('.').all(|part| {
+        let mut chars = part.chars();
+        chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+fn check_field(field: &str) -> Result<(), AppError> {
+    if is_column_name(field) {
+        Ok(())
+    } else {
+        Err(AppError::new(
+            ErrorCode::InvalidArgument,
+            "invalid specification column",
+        ))
+    }
+}
 
 /// Declarative query specification that produces a WHERE clause.
 pub trait Specification: Send + Sync {
     /// Generate `(where_clause, params)`.
     /// The clause should use `$N` placeholders starting at `$offset`.
     fn to_where_clause(&self, offset: usize) -> (String, Vec<DbValue>);
+
+    /// Custom PostgreSQL specifications keep their original SQL. Override
+    /// for MySQL to avoid rewriting quoted literals and comments.
+    fn try_where_clause(
+        &self,
+        offset: usize,
+        dialect: SqlDialect,
+    ) -> Result<(String, Vec<DbValue>), AppError> {
+        if dialect == SqlDialect::Mysql {
+            return Err(AppError::new(
+                ErrorCode::StoreQueryFailed,
+                "custom specification requires MySQL support",
+            ));
+        }
+        Ok(self.to_where_clause(offset))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -25,12 +63,23 @@ impl AndSpec {
 
 impl Specification for AndSpec {
     fn to_where_clause(&self, offset: usize) -> (String, Vec<DbValue>) {
-        let (l_clause, l_params) = self.left.to_where_clause(offset);
-        let (r_clause, r_params) = self.right.to_where_clause(offset + l_params.len());
+        self.try_where_clause(offset, SqlDialect::Postgres)
+            .unwrap_or_else(|_| ("1 = 0".into(), vec![]))
+    }
+
+    fn try_where_clause(
+        &self,
+        offset: usize,
+        dialect: SqlDialect,
+    ) -> Result<(String, Vec<DbValue>), AppError> {
+        let (l_clause, l_params) = self.left.try_where_clause(offset, dialect)?;
+        let (r_clause, r_params) = self
+            .right
+            .try_where_clause(offset + l_params.len(), dialect)?;
         let clause = format!("({l_clause}) AND ({r_clause})");
         let mut params = l_params;
         params.extend(r_params);
-        (clause, params)
+        Ok((clause, params))
     }
 }
 
@@ -48,12 +97,23 @@ impl OrSpec {
 
 impl Specification for OrSpec {
     fn to_where_clause(&self, offset: usize) -> (String, Vec<DbValue>) {
-        let (l_clause, l_params) = self.left.to_where_clause(offset);
-        let (r_clause, r_params) = self.right.to_where_clause(offset + l_params.len());
+        self.try_where_clause(offset, SqlDialect::Postgres)
+            .unwrap_or_else(|_| ("1 = 0".into(), vec![]))
+    }
+
+    fn try_where_clause(
+        &self,
+        offset: usize,
+        dialect: SqlDialect,
+    ) -> Result<(String, Vec<DbValue>), AppError> {
+        let (l_clause, l_params) = self.left.try_where_clause(offset, dialect)?;
+        let (r_clause, r_params) = self
+            .right
+            .try_where_clause(offset + l_params.len(), dialect)?;
         let clause = format!("({l_clause}) OR ({r_clause})");
         let mut params = l_params;
         params.extend(r_params);
-        (clause, params)
+        Ok((clause, params))
     }
 }
 
@@ -74,7 +134,23 @@ impl EqSpec {
 
 impl Specification for EqSpec {
     fn to_where_clause(&self, offset: usize) -> (String, Vec<DbValue>) {
-        (format!("{} = ${}", self.field, offset), vec![self.value.clone()])
+        self.try_where_clause(offset, SqlDialect::Postgres)
+            .unwrap_or_else(|_| ("1 = 0".into(), vec![]))
+    }
+
+    fn try_where_clause(
+        &self,
+        offset: usize,
+        dialect: SqlDialect,
+    ) -> Result<(String, Vec<DbValue>), AppError> {
+        check_field(&self.field)?;
+        if self.value.is_null() {
+            return Ok((format!("{} IS NULL", self.field), vec![]));
+        }
+        Ok((
+            format!("{} = {}", self.field, dialect.placeholder(offset)),
+            vec![self.value.clone()],
+        ))
     }
 }
 
@@ -95,10 +171,20 @@ impl LikeSpec {
 
 impl Specification for LikeSpec {
     fn to_where_clause(&self, offset: usize) -> (String, Vec<DbValue>) {
-        (
-            format!("{} LIKE ${}", self.field, offset),
+        self.try_where_clause(offset, SqlDialect::Postgres)
+            .unwrap_or_else(|_| ("1 = 0".into(), vec![]))
+    }
+
+    fn try_where_clause(
+        &self,
+        offset: usize,
+        dialect: SqlDialect,
+    ) -> Result<(String, Vec<DbValue>), AppError> {
+        check_field(&self.field)?;
+        Ok((
+            format!("{} LIKE {}", self.field, dialect.placeholder(offset)),
             vec![DbValue::Text(self.pattern.clone())],
-        )
+        ))
     }
 }
 
@@ -119,13 +205,26 @@ impl InSpec {
 
 impl Specification for InSpec {
     fn to_where_clause(&self, offset: usize) -> (String, Vec<DbValue>) {
-        let placeholders: Vec<String> = (0..self.values.len())
-            .map(|i| format!("${}", offset + i))
+        self.try_where_clause(offset, SqlDialect::Postgres)
+            .unwrap_or_else(|_| ("1 = 0".into(), vec![]))
+    }
+
+    fn try_where_clause(
+        &self,
+        offset: usize,
+        dialect: SqlDialect,
+    ) -> Result<(String, Vec<DbValue>), AppError> {
+        check_field(&self.field)?;
+        if self.values.is_empty() {
+            return Ok(("1 = 0".into(), vec![]));
+        }
+        let args: Vec<_> = (0..self.values.len())
+            .map(|i| dialect.placeholder(offset + i))
             .collect();
-        (
-            format!("{} IN ({})", self.field, placeholders.join(", ")),
+        Ok((
+            format!("{} IN ({})", self.field, args.join(", ")),
             self.values.clone(),
-        )
+        ))
     }
 }
 
@@ -148,10 +247,25 @@ impl BetweenSpec {
 
 impl Specification for BetweenSpec {
     fn to_where_clause(&self, offset: usize) -> (String, Vec<DbValue>) {
-        (
-            format!("{} BETWEEN ${} AND ${}", self.field, offset, offset + 1),
+        self.try_where_clause(offset, SqlDialect::Postgres)
+            .unwrap_or_else(|_| ("1 = 0".into(), vec![]))
+    }
+
+    fn try_where_clause(
+        &self,
+        offset: usize,
+        dialect: SqlDialect,
+    ) -> Result<(String, Vec<DbValue>), AppError> {
+        check_field(&self.field)?;
+        Ok((
+            format!(
+                "{} BETWEEN {} AND {}",
+                self.field,
+                dialect.placeholder(offset),
+                dialect.placeholder(offset + 1)
+            ),
             vec![self.low.clone(), self.high.clone()],
-        )
+        ))
     }
 }
 
@@ -162,6 +276,25 @@ impl Specification for BetweenSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dialect_and_validation_propagate_through_combinators() {
+        let spec = AndSpec::new(
+            Box::new(InSpec::new("id", vec![])),
+            Box::new(EqSpec::new("users.name", DbValue::Text("test".into()))),
+        );
+        assert_eq!(
+            spec.try_where_clause(1, SqlDialect::Mysql).unwrap().0,
+            "(1 = 0) AND (users.name = ?)"
+        );
+        assert_eq!(spec.to_where_clause(1).0, "(1 = 0) AND (users.name = $1)");
+        let bad = OrSpec::new(
+            Box::new(spec),
+            Box::new(LikeSpec::new("invalid field", "%")),
+        );
+        assert!(bad.try_where_clause(1, SqlDialect::Postgres).is_err());
+        assert_eq!(bad.to_where_clause(1).0, "1 = 0");
+    }
 
     #[test]
     fn test_eq_spec() {

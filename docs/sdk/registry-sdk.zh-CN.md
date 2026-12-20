@@ -96,6 +96,8 @@ Rust 侧在 `rinfra_core::cluster` 中以 `METADATA_SERVICE_NAME`、
 - `stop()`：发送 Deregister、关闭连接。
 - `listNodes()`/`list_nodes()`：主动拉取当前节点列表。
 
+Java、Python 和 TypeScript 客户端发出三次心跳后仍未收到网关消息，会在下一次心跳时断开并重连。Go 客户端等待一次心跳响应的时限为一个心跳间隔。Go 的 `RegisterTimeout` 覆盖连接和注册确认。调用 `ListNodes` 时，若调用方未设置截止时间，默认等待 5 秒。
+
 ## 统一 RPC API（V1）
 
 四语言 SDK 对齐以下 RPC 抽象：
@@ -153,6 +155,8 @@ Rust 侧在 `rinfra_core::cluster` 中以 `METADATA_SERVICE_NAME`、
 ## 兼容性
 
 - 协议：4-byte big-endian length + JSON（externally tagged enum）
+- 网关接收的注册和控制请求上限仍为 64 KiB，完整节点列表的 JSON 上限为 8 MiB。如果节点列表可能超过 64 KiB，请先升级 Rust Worker 以及 Go 和 Java 客户端，再升级网关。旧客户端无法读取超出原上限的帧。
+- 列表超过 8 MiB 或后端读取失败时，网关会记录警告并保持注册，不发送空列表或部分列表。SDK 查询可能超时，Rust Worker 会保留上一次快照。请检查后端或缩减注册元数据，下一次成功查询即可恢复同步。
 - Rust 不拆独立 SDK，现有 runtime 实现是参考实现。
 - `NodeInfo.status` 在协议层是可选字段：新 SDK 连旧 Main（不返回 `status`）时所有节点按
   `Online` 处理；旧 SDK 连新 Main 时会忽略这个多出来的字段。两种组合都能正常工作，区别在于

@@ -33,7 +33,9 @@ pub fn load_from_file(path: &Path) -> Result<RinfraConfig, AppError> {
         )
     })?;
     info!(path = %path.display(), "config loaded");
-    load_from_str(&content)
+    let mut config = load_from_str(&content)?;
+    config.config_path = path.display().to_string();
+    Ok(config)
 }
 
 /// Apply environment variable overrides with prefix `RINFRA_`.
@@ -82,6 +84,10 @@ pub fn load_with_env(path: &Path) -> Result<RinfraConfig, AppError> {
     serde_json::from_value::<RinfraConfig>(value.clone())
         // Runs after the env merge so an override typo is reported too.
         .inspect(|config| warn_unknown_keys(&value, config))
+        .map(|mut config| {
+            config.config_path = path.display().to_string();
+            config
+        })
         .map_err(|e| {
             AppError::new(
                 ErrorCode::ConfigParseFailed,

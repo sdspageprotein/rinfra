@@ -1,6 +1,7 @@
 #![cfg(feature = "mysql")]
 
 use std::time::Instant;
+use super::PoolSource;
 
 use async_trait::async_trait;
 use rinfra_core::config::MysqlConfig;
@@ -14,13 +15,35 @@ use tracing::{info, warn};
 pub struct MysqlStore {
     config: MysqlConfig,
     pool: RwLock<Option<MySqlPool>>,
+    source: PoolSource,
 }
 
 impl MysqlStore {
+    /// Reuse a host pool without migrations, reconnecting or closing it on shutdown.
+    pub fn from_pool(pool: MySqlPool) -> Self {
+        Self {
+            config: MysqlConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            pool: RwLock::new(Some(pool)),
+            source: PoolSource::Shared,
+        }
+    }
+
+    /// Transfer shutdown responsibility for this pool to the adapter.
+    pub fn from_owned_pool(pool: MySqlPool) -> Self {
+        Self {
+            source: PoolSource::Transferred,
+            ..Self::from_pool(pool)
+        }
+    }
+
     pub fn new(config: MysqlConfig) -> Self {
         Self {
             config,
             pool: RwLock::new(None),
+            source: PoolSource::Config,
         }
     }
 
@@ -35,11 +58,14 @@ impl MysqlStore {
 #[async_trait]
 impl Store for MysqlStore {
     async fn connect(&self) -> Result<(), AppError> {
+        if self.source != PoolSource::Config {
+            return self.pool().await.map(|_| ());
+        }
         if !self.config.enabled {
             info!("mysql store disabled, skipping connect");
             return Ok(());
         }
-        info!(url = %self.config.url, "mysql store connecting");
+        info!("mysql store connecting");
         let pool = MySqlPoolOptions::new()
             .max_connections(self.config.max_connections)
             .idle_timeout(std::time::Duration::from_secs(self.config.idle_timeout_secs))
@@ -58,15 +84,16 @@ impl Store for MysqlStore {
 
     async fn disconnect(&self) -> Result<(), AppError> {
         if let Some(pool) = self.pool.write().await.take() {
-            pool.close().await;
+            if self.source != PoolSource::Shared {
+                pool.close().await;
+            }
             info!("mysql store disconnected");
         }
         Ok(())
     }
 
     async fn health_check(&self) -> Result<bool, AppError> {
-        let guard = self.pool.read().await;
-        let Some(pool) = guard.as_ref() else {
+        let Some(pool) = self.pool.read().await.clone() else {
             if !self.config.enabled {
                 return Ok(true);
             }
@@ -75,7 +102,7 @@ impl Store for MysqlStore {
         let labels = [("backend", "mysql")];
         metrics::gauge!("db_pool_size", &labels).set(pool.size() as f64);
         metrics::gauge!("db_pool_idle", &labels).set(pool.num_idle() as f64);
-        match sqlx::query("SELECT 1").execute(pool).await {
+        match sqlx::query("SELECT 1").execute(&pool).await {
             Ok(_) => Ok(true),
             Err(e) => {
                 warn!(error = %e, "mysql health check failed");
@@ -241,6 +268,10 @@ impl Transaction for MysqlTransaction {
 
 #[async_trait]
 impl DbConnection for MysqlStore {
+    fn dialect(&self) -> rinfra_core::store::SqlDialect {
+        rinfra_core::store::SqlDialect::Mysql
+    }
+
     async fn executor(&self) -> Result<Box<dyn DbExecutor>, AppError> {
         let pool = self.pool().await?;
         Ok(Box::new(MysqlExecutor {
@@ -285,28 +316,44 @@ fn mysql_row_to_db_row(row: &sqlx::mysql::MySqlRow) -> Result<DbRow, AppError> {
     let columns: Vec<String> = row.columns().iter().map(|c| c.name().to_string()).collect();
     let mut values = Vec::with_capacity(columns.len());
     for col in row.columns() {
-        let type_name = col.type_info().name();
-        let val = match type_name {
-            "BOOLEAN" | "TINYINT(1)" => {
-                let v: Option<bool> = row.try_get(col.ordinal()).ok();
-                v.map(DbValue::Bool).unwrap_or(DbValue::Null)
+        use sqlx::ValueRef;
+        let index = col.ordinal();
+        let decode = |e: sqlx::Error| {
+            AppError::new(
+                ErrorCode::StoreQueryFailed,
+                format!(
+                    "failed to decode column '{}' ({}): {e}",
+                    col.name(),
+                    col.type_info().name()
+                ),
+            )
+        };
+        let raw = row.try_get_raw(index).map_err(decode)?;
+        if raw.is_null() {
+            values.push(DbValue::Null);
+            continue;
+        }
+        let val = match col.type_info().name() {
+            "BOOLEAN" | "TINYINT(1)" => DbValue::Bool(row.try_get(index).map_err(decode)?),
+            "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "BIGINT" => {
+                DbValue::Int(row.try_get(index).map_err(decode)?)
             }
-            "TINYINT" | "SMALLINT" | "INT" | "BIGINT" => {
-                let v: Option<i64> = row.try_get(col.ordinal()).ok();
-                v.map(DbValue::Int).unwrap_or(DbValue::Null)
+            "TINYINT UNSIGNED" | "SMALLINT UNSIGNED" | "MEDIUMINT UNSIGNED" | "INT UNSIGNED"
+            | "BIGINT UNSIGNED" => {
+                let v: u64 = row.try_get(index).map_err(decode)?;
+                DbValue::Int(i64::try_from(v).map_err(|_| {
+                    AppError::new(
+                        ErrorCode::StoreQueryFailed,
+                        format!("column '{}' exceeds i64", col.name()),
+                    )
+                })?)
             }
-            "FLOAT" | "DOUBLE" | "DECIMAL" => {
-                let v: Option<f64> = row.try_get(col.ordinal()).ok();
-                v.map(DbValue::Float).unwrap_or(DbValue::Null)
+            "FLOAT" => DbValue::Float(f64::from(row.try_get::<f32, _>(index).map_err(decode)?)),
+            "DOUBLE" => DbValue::Float(row.try_get(index).map_err(decode)?),
+            "BLOB" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" | "BINARY" | "VARBINARY" => {
+                DbValue::Bytes(row.try_get(index).map_err(decode)?)
             }
-            "BLOB" | "BINARY" | "VARBINARY" => {
-                let v: Option<Vec<u8>> = row.try_get(col.ordinal()).ok();
-                v.map(DbValue::Bytes).unwrap_or(DbValue::Null)
-            }
-            _ => {
-                let v: Option<String> = row.try_get(col.ordinal()).ok();
-                v.map(DbValue::Text).unwrap_or(DbValue::Null)
-            }
+            _ => DbValue::Text(row.try_get(index).map_err(decode)?),
         };
         values.push(val);
     }

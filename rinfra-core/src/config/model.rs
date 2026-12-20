@@ -128,6 +128,14 @@ fn default_nats_consumer_group() -> String {
     "rinfra-workers".to_string()
 }
 
+fn default_nats_max_pending_acks() -> usize {
+    4096
+}
+
+fn default_nats_pending_ack_ttl_secs() -> u64 {
+    300
+}
+
 fn default_nats_connect_timeout_secs() -> u64 {
     5
 }
@@ -148,6 +156,10 @@ fn hostname_or_uuid() -> String {
 
 fn default_redis_stream_block_ms() -> u64 {
     2000
+}
+
+fn default_claim_idle_ms() -> u64 {
+    60_000
 }
 
 fn default_redis_stream_batch_size() -> usize {
@@ -265,6 +277,22 @@ pub struct PluginConfigs {
     pub telemetry: TelemetryConfig,
 }
 
+fn default_health_path() -> String {
+    "/health".into()
+}
+fn default_liveness_path() -> String {
+    "/healthz".into()
+}
+fn default_readiness_path() -> String {
+    "/readyz".into()
+}
+fn default_subject_prefix() -> String {
+    "rinfra".into()
+}
+fn default_http_breaker() -> Option<crate::CircuitBreakerConfig> {
+    Some(Default::default())
+}
+
 fn default_metrics_endpoint() -> String {
     "/metrics".to_string()
 }
@@ -288,6 +316,14 @@ impl Default for MetricsConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthConfig {
+    #[serde(default = "default_health_path")]
+    pub path: String,
+    #[serde(default = "default_liveness_path")]
+    pub liveness_path: String,
+    #[serde(default = "default_readiness_path")]
+    pub readiness_path: String,
+    #[serde(default)]
+    pub listeners: Vec<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -295,6 +331,10 @@ pub struct HealthConfig {
 impl Default for HealthConfig {
     fn default() -> Self {
         Self {
+            path: default_health_path(),
+            liveness_path: default_liveness_path(),
+            readiness_path: default_readiness_path(),
+            listeners: Default::default(),
             enabled: default_true(),
         }
     }
@@ -508,7 +548,7 @@ pub struct ClusterPluginConfigs {
     /// letting in-flight requests drain. 0 skips draining entirely.
     #[serde(default = "default_drain_wait_secs")]
     pub drain_wait_secs: u64,
-    /// Discovery backend: `embedded` (default) or `etcd`.
+    /// Discovery backend: `embedded` (default), `etcd` or `external`.
     ///
     /// Kept as a `String` rather than deserialised straight into
     /// [`ClusterBackend`](crate::cluster::ClusterBackend) so an invalid value
@@ -542,6 +582,10 @@ impl ClusterPluginConfigs {
         self.mode == "cluster"
     }
 
+    pub fn is_external(&self) -> bool {
+        self.is_cluster() && self.backend.trim().eq_ignore_ascii_case("external")
+    }
+
     pub fn is_main(&self) -> bool {
         self.role == "main"
     }
@@ -552,7 +596,9 @@ impl ClusterPluginConfigs {
 
     /// Parses [`Self::backend`], returning `CLUSTER_BACKEND_UNSUPPORTED` for
     /// unknown values.
-    pub fn cluster_backend(&self) -> Result<crate::cluster::ClusterBackend, crate::error::AppError> {
+    pub fn cluster_backend(
+        &self,
+    ) -> Result<crate::cluster::ClusterBackend, crate::error::AppError> {
         crate::cluster::ClusterBackend::parse(&self.backend)
     }
 }
@@ -635,6 +681,9 @@ impl Default for AesGcmConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RateLimitPluginConfigs {
+    /// Name of the instance used by the unqualified AppState accessor.
+    #[serde(default)]
+    pub default: Option<String>,
     #[serde(default)]
     pub memory: MemoryRateLimitConfig,
     #[serde(default)]
@@ -672,8 +721,18 @@ impl Default for MemoryRateLimitConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RedisRateLimitAlgorithm {
+    #[default]
+    FixedWindow,
+    TokenBucket,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RedisRateLimitConfig {
+    #[serde(default)]
+    pub algorithm: RedisRateLimitAlgorithm,
     #[serde(default = "default_false")]
     pub enabled: bool,
     #[serde(default = "default_false")]
@@ -691,6 +750,7 @@ pub struct RedisRateLimitConfig {
 impl Default for RedisRateLimitConfig {
     fn default() -> Self {
         Self {
+            algorithm: RedisRateLimitAlgorithm::default(),
             enabled: default_false(),
             required: default_false(),
             url: default_redis_url(),
@@ -703,6 +763,9 @@ impl Default for RedisRateLimitConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CachePluginConfigs {
+    /// Name of the instance used by the unqualified AppState accessor.
+    #[serde(default)]
+    pub default: Option<String>,
     #[serde(default)]
     pub memory: MemoryCacheConfig,
     #[serde(default)]
@@ -714,6 +777,8 @@ pub struct CachePluginConfigs {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MultilevelCacheConfig {
     #[serde(default = "default_false")]
+    pub isolated_l1: bool,
+    #[serde(default = "default_false")]
     pub enabled: bool,
     #[serde(default = "default_l1_max_capacity")]
     pub l1_max_capacity: u64,
@@ -724,6 +789,7 @@ pub struct MultilevelCacheConfig {
 impl Default for MultilevelCacheConfig {
     fn default() -> Self {
         Self {
+            isolated_l1: default_false(),
             enabled: default_false(),
             l1_max_capacity: default_l1_max_capacity(),
             l1_ttl_secs: default_l1_ttl_secs(),
@@ -753,6 +819,9 @@ impl Default for MemoryCacheConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RedisCacheConfig {
+    /// Empty preserves legacy key names and disables bulk deletion.
+    #[serde(default)]
+    pub namespace: String,
     #[serde(default = "default_false")]
     pub enabled: bool,
     #[serde(default = "default_false")]
@@ -764,6 +833,7 @@ pub struct RedisCacheConfig {
 impl Default for RedisCacheConfig {
     fn default() -> Self {
         Self {
+            namespace: String::new(),
             enabled: default_false(),
             required: default_false(),
             url: default_redis_url(),
@@ -928,6 +998,8 @@ impl Default for AuthMiddlewareConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RateLimitMiddlewareConfig {
+    #[serde(default)]
+    pub fail_open: bool,
     #[serde(default = "default_false")]
     pub enabled: bool,
     #[serde(default = "default_ratelimit_key_strategy")]
@@ -937,6 +1009,7 @@ pub struct RateLimitMiddlewareConfig {
 impl Default for RateLimitMiddlewareConfig {
     fn default() -> Self {
         Self {
+            fail_open: false,
             enabled: default_false(),
             key_strategy: default_ratelimit_key_strategy(),
         }
@@ -993,6 +1066,9 @@ impl Default for TimeoutConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StorePluginConfigs {
+    /// Name of the instance used by the unqualified AppState accessor.
+    #[serde(default)]
+    pub default: Option<String>,
     #[serde(default)]
     pub postgres: PostgresConfig,
     #[serde(default)]
@@ -1153,6 +1229,12 @@ impl Default for MemoryMqConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NatsConfig {
+    #[serde(default = "default_subject_prefix")]
+    pub subject_prefix: String,
+    #[serde(default = "default_true")]
+    pub create_stream: bool,
+    #[serde(default = "default_true")]
+    pub create_consumer: bool,
     #[serde(default = "default_nats_url")]
     pub url: String,
     #[serde(default = "default_nats_stream_name")]
@@ -1161,6 +1243,10 @@ pub struct NatsConfig {
     pub consumer_group: String,
     #[serde(default)]
     pub max_reconnects: Option<usize>,
+    #[serde(default = "default_nats_max_pending_acks")]
+    pub max_pending_acks: usize,
+    #[serde(default = "default_nats_pending_ack_ttl_secs")]
+    pub pending_ack_ttl_secs: u64,
     #[serde(default = "default_nats_connect_timeout_secs")]
     pub connect_timeout_secs: u64,
 }
@@ -1168,10 +1254,15 @@ pub struct NatsConfig {
 impl Default for NatsConfig {
     fn default() -> Self {
         Self {
+            subject_prefix: default_subject_prefix(),
+            create_stream: default_true(),
+            create_consumer: default_true(),
             url: default_nats_url(),
             stream_name: default_nats_stream_name(),
             consumer_group: default_nats_consumer_group(),
             max_reconnects: None,
+            max_pending_acks: default_nats_max_pending_acks(),
+            pending_ack_ttl_secs: default_nats_pending_ack_ttl_secs(),
             connect_timeout_secs: default_nats_connect_timeout_secs(),
         }
     }
@@ -1191,6 +1282,9 @@ pub struct RedisStreamMqConfig {
     pub block_ms: u64,
     #[serde(default = "default_redis_stream_batch_size")]
     pub batch_size: usize,
+    /// Reclaim unacknowledged entries after this much idle time (Redis 6.2+).
+    #[serde(default = "default_claim_idle_ms")]
+    pub claim_idle_ms: u64,
 }
 
 impl Default for RedisStreamMqConfig {
@@ -1202,6 +1296,7 @@ impl Default for RedisStreamMqConfig {
             max_len: None,
             block_ms: default_redis_stream_block_ms(),
             batch_size: default_redis_stream_batch_size(),
+            claim_idle_ms: default_claim_idle_ms(),
         }
     }
 }
@@ -1380,6 +1475,10 @@ impl Default for LocalFileStoreConfig {
 // HttpClient
 // ---------------------------------------------------------------------------
 
+fn default_max_response_bytes() -> usize {
+    16 * 1024 * 1024
+}
+
 fn default_http_client_timeout_secs() -> u64 {
     30
 }
@@ -1398,6 +1497,11 @@ fn default_http_client_retry_delay_ms() -> u64 {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HttpClientConfig {
+    #[serde(default = "default_http_breaker")]
+    pub circuit_breaker: Option<crate::CircuitBreakerConfig>,
+    /// Maximum buffered response size. Zero disables the limit.
+    #[serde(default = "default_max_response_bytes")]
+    pub max_response_bytes: usize,
     #[serde(default = "default_false")]
     pub enabled: bool,
     #[serde(default = "default_http_client_timeout_secs")]
@@ -1413,10 +1517,12 @@ pub struct HttpClientConfig {
 impl Default for HttpClientConfig {
     fn default() -> Self {
         Self {
+            circuit_breaker: default_http_breaker(),
             enabled: default_false(),
             timeout_secs: default_http_client_timeout_secs(),
             user_agent: default_http_client_user_agent(),
             max_retries: default_http_client_max_retries(),
+            max_response_bytes: default_max_response_bytes(),
             retry_delay_ms: default_http_client_retry_delay_ms(),
         }
     }
@@ -1740,7 +1846,10 @@ mod tests {
         }"#;
         let config: RinfraConfig = serde_json::from_str(json).unwrap();
         assert_eq!(config.app.name, "biz-svc");
-        assert_eq!(config.business["payment_gateway"], "https://pay.example.com");
+        assert_eq!(
+            config.business["payment_gateway"],
+            "https://pay.example.com"
+        );
         assert_eq!(config.business["max_retry"], 3);
     }
 

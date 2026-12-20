@@ -1,3 +1,4 @@
+#![cfg(all(feature = "http-server", feature = "http-client"))]
 //! End-to-end check that the "ip" rate limit key strategy actually sees the
 //! peer address. This only works when the server is started through
 //! `HttpServer::start`, which installs `ConnectInfo<SocketAddr>`; a plain
@@ -49,6 +50,7 @@ fn rate_limited_server(addr: String) -> HttpServer {
     registry
         .register(Arc::new(RateLimitHttpMiddleware::new(Arc::new(
             RateLimitState {
+                fail_open: false,
                 limiter: Arc::new(MemoryRateLimiter::new(&config)),
                 key_strategy: "ip".to_string(),
             },

@@ -18,13 +18,19 @@ use tracing::{debug, warn};
 pub struct WsTracker {
     active: AtomicUsize,
     all_closed: Notify,
+    force: CancellationToken,
 }
 
 impl WsTracker {
     pub fn new() -> Self {
+        Self::with_force(CancellationToken::new())
+    }
+
+    pub(crate) fn with_force(force: CancellationToken) -> Self {
         Self {
             active: AtomicUsize::new(0),
             all_closed: Notify::new(),
+            force,
         }
     }
 
@@ -43,20 +49,35 @@ impl WsTracker {
         self.active.load(Ordering::SeqCst)
     }
 
+    pub(crate) async fn wait(&self) {
+        loop {
+            // Register before reading the counter to avoid missing the final disconnect.
+            let closed = self.all_closed.notified();
+            if self.active_count() == 0 {
+                return;
+            }
+            closed.await;
+        }
+    }
+
     /// Wait until all tracked connections have closed, or timeout expires.
     pub async fn wait_all_closed(&self, timeout: Duration) {
-        if self.active_count() == 0 {
-            return;
+        if tokio::time::timeout(timeout, self.wait()).await.is_err() {
+            warn!(
+                remaining = self.active_count(),
+                "ws drain timeout, some connections still open"
+            );
         }
-        tokio::select! {
-            _ = self.all_closed.notified() => {}
-            _ = tokio::time::sleep(timeout) => {
-                warn!(
-                    remaining = self.active_count(),
-                    "ws drain timeout, some connections still open"
-                );
-            }
-        }
+    }
+}
+
+// Reserve before returning the upgrade response. The callback may be polled
+// after the HTTP server finishes draining, or dropped if the upgrade fails.
+struct TrackedUpgrade(Arc<WsTracker>);
+
+impl Drop for TrackedUpgrade {
+    fn drop(&mut self) {
+        self.0.on_disconnect();
     }
 }
 
@@ -84,8 +105,24 @@ pub async fn ws_upgrade_handler(
 
     let token = shutdown.map(|e| e.0).unwrap_or_else(CancellationToken::new);
     let config = ws_config.map(|e| e.0).unwrap_or_default();
-    let tracker = tracker.map(|e| e.0);
-    ws.on_upgrade(move |socket| handle_socket(socket, handler, params, token, config, tracker))
+    let guard = tracker.map(|e| {
+        e.0.on_connect();
+        TrackedUpgrade(e.0)
+    });
+    ws.on_upgrade(move |socket| async move {
+        let work = handle_socket(socket, handler, params, token, config);
+        if let Some(guard) = guard {
+            // Axum runs upgrades outside Hyper's connection task. Keep the
+            // reservation until even a stalled callback or socket write drops.
+            tokio::select! {
+                biased;
+                _ = guard.0.force.cancelled() => {}
+                _ = work => {}
+            }
+        } else {
+            work.await;
+        }
+    })
 }
 
 async fn handle_socket(
@@ -94,17 +131,9 @@ async fn handle_socket(
     params: WsConnectParams,
     shutdown: CancellationToken,
     config: WsOptions,
-    tracker: Option<Arc<WsTracker>>,
 ) {
-    if let Some(ref t) = tracker {
-        t.on_connect();
-    }
-
     if let Err(e) = handler.on_open(params).await {
         warn!(error = %e, "ws on_open failed");
-        if let Some(ref t) = tracker {
-            t.on_disconnect();
-        }
         return;
     }
 
@@ -172,9 +201,6 @@ async fn handle_socket(
         warn!(error = %e, "ws on_close failed");
     }
 
-    if let Some(ref t) = tracker {
-        t.on_disconnect();
-    }
     debug!("websocket connection closed");
 }
 

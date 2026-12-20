@@ -127,6 +127,10 @@ pub enum ErrorCode {
     // Generic
     Internal,
     InvalidArgument,
+
+    // Append variants to preserve indices for binary serde formats.
+    StoreDecodeFailed,
+    StoreOutcomeUnknown,
 }
 
 impl ErrorCode {
@@ -149,6 +153,8 @@ impl ErrorCode {
             Self::ServerStartFailed => "SERVER_START_FAILED",
             Self::StoreConnectionFailed => "STORE_CONNECTION_FAILED",
             Self::StoreQueryFailed => "STORE_QUERY_FAILED",
+            Self::StoreDecodeFailed => "STORE_DECODE_FAILED",
+            Self::StoreOutcomeUnknown => "STORE_OUTCOME_UNKNOWN",
             Self::StoreMigrationFailed => "STORE_MIGRATION_FAILED",
             Self::StoreNotFound => "STORE_NOT_FOUND",
             Self::StoreInvalidSortField => "STORE_INVALID_SORT_FIELD",
@@ -227,6 +233,7 @@ impl ErrorCode {
             Self::ServerStartFailed => 500,
             Self::StoreConnectionFailed => 500,
             Self::StoreQueryFailed => 500,
+            Self::StoreDecodeFailed | Self::StoreOutcomeUnknown => 500,
             Self::StoreMigrationFailed => 500,
             Self::StoreNotFound => 404,
             Self::StoreInvalidSortField => 400,

@@ -1,3 +1,5 @@
+import { once } from "node:events";
+import net from "node:net";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { RegistryClient, Resolver, RpcInvoker, RpcError, type RpcNodeInfo } from "./index.js";
@@ -127,4 +129,34 @@ test("invoker retries unavailable errors", async () => {
   );
   assert.deepEqual(result, { ok: true });
   assert.equal(calls, 3);
+});
+
+test("a silent gateway cannot keep a worker connected", {timeout: 2500}, async () => {
+  const gateway = net.createServer();
+  gateway.listen(0, "127.0.0.1");
+  await once(gateway, "listening");
+  const address = gateway.address() as net.AddressInfo;
+  const client = new RegistryClient(
+    { mainAddress: `127.0.0.1:${address.port}`, clusterToken: "test", pingIntervalMs: 40 },
+    { nodeId: "n1", endpoints: [{ protocol: "http", address: "localhost:8080" }], metadata: {} }
+  );
+  const accepted = once(gateway, "connection");
+  const started = client.start();
+  const [peer] = await accepted;
+  try {
+    await once(peer, "data");
+    const ack = Buffer.from(JSON.stringify({ RegisterAck: { success: true } }));
+    const header = Buffer.alloc(4);
+    header.writeUInt32BE(ack.length);
+    peer.write(Buffer.concat([header, ack]));
+    await started;
+    assert.equal(client.state, "CONNECTED");
+    peer.resume();
+    await once(peer, "close", { signal: AbortSignal.timeout(1000) });
+    assert.equal(client.state, "RECONNECTING");
+  } finally {
+    await client.stop();
+    peer.destroy();
+    gateway.close();
+  }
 });

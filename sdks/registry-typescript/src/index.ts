@@ -40,8 +40,13 @@ export class RegistryClient {
   private reconnectDelayMs = 3000;
   private pingTimer: NodeJS.Timeout | null = null;
   private buffered = Buffer.alloc(0);
-  private inbox: AnyJson[] = [];
-  private waiters: Array<{ variant: string; resolve: (v: AnyJson) => void }> = [];
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private unansweredPings = 0;
+  private waiters: Array<{
+    variant: string;
+    resolve: (value: AnyJson) => void;
+    reject: (error: Error) => void;
+  }> = [];
 
   constructor(config: RegistryClientConfig, registration: Registration) {
     assertNodeRuntime();
@@ -69,6 +74,8 @@ export class RegistryClient {
   async stop(): Promise<void> {
     this.running = false;
     this.stateValue = "STOPPING";
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
     this.sendDeregister();
     this.clearPing();
     await this.closeSocket();
@@ -92,19 +99,28 @@ export class RegistryClient {
       throw new Error("mainAddress must be host:port");
     }
 
-    await new Promise<void>((resolve, reject) => {
-      const socket = net.createConnection({ host, port });
-      this.socket = socket;
-      socket.on("connect", () => resolve());
-      socket.on("data", (chunk: Buffer) => this.handleData(chunk));
-      socket.on("close", () => void this.handleClose());
-      socket.on("error", reject);
+    const socket = net.createConnection({ host, port });
+    this.socket = socket;
+    socket.on("data", (chunk: Buffer) => {
+      if (socket !== this.socket) return;
+      try {
+        this.handleData(chunk);
+      } catch {
+        socket.destroy();
+      }
     });
-
+    socket.once("close", () => this.handleClose(socket));
     try {
+      await new Promise<void>((resolve, reject) => {
+        socket.once("connect", resolve);
+        socket.on("error", reject);
+        socket.once("close", () => reject(new Error("registry connection closed")));
+      });
+      if (socket !== this.socket || !this.running) throw new Error("client stopped");
       this.stateValue = "REGISTERING";
       this.send(this.buildRegisterMessage());
       const ack = await this.waitVariant("RegisterAck", this.config.registerTimeoutMs);
+      if (socket !== this.socket || !this.running) throw new Error("client stopped");
       if (!ack.success) {
         this.authFailed = true;
         throw new Error(`register failed: ${String(ack.error ?? "unknown")}`);
@@ -113,35 +129,46 @@ export class RegistryClient {
       this.reconnectDelayMs = 3000;
       this.startPing();
     } catch (err) {
-      await this.closeSocket();
-      if (!this.authFailed) this.scheduleReconnect();
+      socket.destroy();
       throw err;
     }
   }
 
-  private async handleClose(): Promise<void> {
+  private handleClose(socket: net.Socket): void {
+    if (socket !== this.socket) return;
+    this.socket = null;
     this.clearPing();
-    if (this.running && !this.authFailed && this.stateValue !== "STOPPING") {
-      this.scheduleReconnect();
+    this.buffered = Buffer.alloc(0);
+    for (const waiter of this.waiters.splice(0)) {
+      waiter.reject(new Error("registry connection closed"));
     }
-  }
-
-  private scheduleReconnect(): void {
+    if (!this.running || this.authFailed) {
+      this.stateValue = "DISCONNECTED";
+      return;
+    }
+    // Only the current socket's close event can schedule its replacement.
     this.stateValue = "RECONNECTING";
     const jitter = this.reconnectDelayMs * (0.1 + Math.random() * 0.1);
     const delay = Math.min(30_000, this.reconnectDelayMs + jitter);
     this.reconnectDelayMs = Math.min(30_000, this.reconnectDelayMs * 2);
-    setTimeout(() => {
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
       void this.connectAndRegister(false).catch(() => undefined);
     }, delay);
   }
 
   private startPing(): void {
     this.clearPing();
+    this.unansweredPings = 0;
     this.pingTimer = setInterval(() => {
-      if (this.stateValue === "CONNECTED") {
-        this.send("Ping");
+      if (this.stateValue !== "CONNECTED") return;
+      if (this.unansweredPings >= 3) {
+        this.stateValue = "RECONNECTING";
+        this.socket?.destroy();
+        return;
       }
+      this.unansweredPings++;
+      this.send("Ping");
     }, this.config.pingIntervalMs);
   }
 
@@ -174,10 +201,12 @@ export class RegistryClient {
     this.buffered = Buffer.concat([this.buffered, chunk]);
     while (this.buffered.length >= 4) {
       const size = this.buffered.readUInt32BE(0);
+      if (size > 8 * 1024 * 1024) throw new Error("registry response exceeds 8 MiB");
       if (this.buffered.length < 4 + size) break;
       const payload = this.buffered.subarray(4, 4 + size);
       this.buffered = this.buffered.subarray(4 + size);
       const parsed = JSON.parse(payload.toString("utf8")) as unknown;
+      this.unansweredPings = 0;
       if (parsed === "Ping") {
         this.send("Pong");
         continue;
@@ -186,53 +215,39 @@ export class RegistryClient {
         continue;
       }
       if (parsed && typeof parsed === "object") {
-        this.inbox.push(parsed as AnyJson);
-      }
-      this.drainWaiters();
-    }
-  }
-
-  private drainWaiters(): void {
-    if (this.waiters.length === 0 || this.inbox.length === 0) return;
-    const nextInbox: AnyJson[] = [];
-    for (const msg of this.inbox) {
-      let consumed = false;
-      for (const waiter of this.waiters) {
-        const body = msg[waiter.variant];
-        if (body !== undefined) {
-          waiter.resolve(body as AnyJson);
-          consumed = true;
-          this.waiters = this.waiters.filter((w) => w !== waiter);
-          break;
+        const msg = parsed as AnyJson;
+        const index = this.waiters.findIndex(w => Object.hasOwn(msg, w.variant));
+        if (index >= 0) {
+          const [waiter] = this.waiters.splice(index, 1);
+          waiter.resolve(msg[waiter.variant] as AnyJson);
         }
       }
-      if (!consumed) nextInbox.push(msg);
     }
-    this.inbox = nextInbox;
   }
 
   private waitVariant(variant: string, timeoutMs: number): Promise<AnyJson> {
-    for (const msg of this.inbox) {
-      if (msg[variant] !== undefined) {
-        return Promise.resolve(msg[variant] as AnyJson);
-      }
-    }
     return new Promise<AnyJson>((resolve, reject) => {
       const timer = setTimeout(() => {
-        this.waiters = this.waiters.filter((w) => w.resolve !== wrappedResolve);
+        this.waiters = this.waiters.filter(w => w !== waiter);
         reject(new Error(`timeout waiting ${variant}`));
       }, timeoutMs);
-      const wrappedResolve = (body: AnyJson) => {
-        clearTimeout(timer);
-        resolve(body);
+      const waiter = {
+        variant,
+        resolve: (body: AnyJson) => {
+          clearTimeout(timer);
+          resolve(body);
+        },
+        reject: (error: Error) => {
+          clearTimeout(timer);
+          reject(error);
+        }
       };
-      this.waiters.push({ variant, resolve: wrappedResolve });
+      this.waiters.push(waiter);
     });
   }
 
   private async closeSocket(): Promise<void> {
     const socket = this.socket;
-    this.socket = null;
     if (!socket) return;
     await new Promise<void>((resolve) => {
       socket.once("close", () => resolve());

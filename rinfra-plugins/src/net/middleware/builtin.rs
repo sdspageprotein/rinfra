@@ -356,13 +356,26 @@ pub fn builtin_http_middlewares(
         }))));
     }
 
-    if middleware_config.rate_limit.enabled
-        && let Some(limiter) = app_state.ratelimiter()
-    {
+    #[cfg(not(feature = "jwt-auth"))]
+    if middleware_config.auth.enabled {
+        return Err(AppError::new(
+            ErrorCode::PluginInitFailed,
+            "auth requires feature jwt-auth",
+        ));
+    }
+
+    if middleware_config.rate_limit.enabled {
+        let limiter = app_state.ratelimiter().ok_or_else(|| {
+            AppError::new(
+                ErrorCode::PluginInitFailed,
+                "rate_limit requires a configured limiter",
+            )
+        })?;
         mws.push(Arc::new(RateLimitHttpMiddleware::new(Arc::new(
             RateLimitState {
                 limiter: limiter.clone(),
                 key_strategy: middleware_config.rate_limit.key_strategy.clone(),
+                fail_open: middleware_config.rate_limit.fail_open,
             },
         ))));
     }

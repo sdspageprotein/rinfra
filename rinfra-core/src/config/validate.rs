@@ -19,14 +19,27 @@ use crate::error::{AppError, ErrorCode};
 /// Every violation is collected before returning, so one round of fixes can
 /// clear all of them instead of surfacing them one restart at a time.
 pub fn validate(config: &RinfraConfig) -> Result<(), AppError> {
+    validate_selected(config, |_| true, true)
+}
+
+/// Validate only selected built-ins. Replacements validate their own settings
+/// through Plugin::validate. Embedded hosts can omit listener/cluster checks.
+pub fn validate_selected(
+    config: &RinfraConfig,
+    selected: impl Fn(&str) -> bool,
+    application: bool,
+) -> Result<(), AppError> {
     let mut issues = Vec::new();
 
-    validate_net(config, &mut issues);
-    validate_cluster(config, &mut issues);
-    validate_mq(config, &mut issues);
-    validate_timer(config, &mut issues);
-    validate_store(config, &mut issues);
-    validate_ratelimit(config, &mut issues);
+    validate_backends(config, &mut issues, &selected);
+    if application {
+        validate_net(config, &mut issues);
+        validate_cluster(config, &mut issues);
+    }
+    validate_mq(config, &mut issues, &selected);
+    validate_timer(config, &mut issues, &selected);
+    validate_store(config, &mut issues, &selected);
+    validate_ratelimit(config, &mut issues, &selected);
 
     if issues.is_empty() {
         return Ok(());
@@ -53,10 +66,119 @@ where
     }
 }
 
+fn validate_backends(
+    config: &RinfraConfig,
+    issues: &mut Vec<String>,
+    selected: &impl Fn(&str) -> bool,
+) {
+    let plugins = &config.plugins;
+    // Names may be supplied by custom plugins. Resolve them after plugin build.
+    for (path, name) in [
+        ("store", &plugins.store.default),
+        ("cache", &plugins.cache.default),
+        ("ratelimit", &plugins.ratelimit.default),
+    ] {
+        if name.as_ref().is_some_and(|name| name.trim().is_empty()) {
+            issues.push(format!("plugins.{path}.default cannot be empty"));
+        }
+    }
+    for (path, enabled, backend) in [
+        (
+            "file_store.backend",
+            plugins.file_store.enabled,
+            &plugins.file_store.backend,
+        ),
+        (
+            "audit.backend",
+            plugins.audit.enabled,
+            &plugins.audit.backend,
+        ),
+        ("timer.engine", plugins.timer.enabled, &plugins.timer.engine),
+    ] {
+        if enabled && backend.trim().is_empty() {
+            issues.push(format!("plugins.{path} cannot be empty"));
+        }
+    }
+    let cache = &plugins.cache;
+    if selected("cache.multilevel")
+        && cache.multilevel.enabled
+        && !((cache.memory.enabled || cache.multilevel.isolated_l1) && cache.redis.enabled)
+    {
+        issues.push("plugins.cache.multilevel requires memory and redis".into());
+    }
+    if selected("cache.redis")
+        && cache.redis.enabled
+        && !cache
+            .redis
+            .namespace
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        issues.push(
+            "plugins.cache.redis.namespace accepts only ASCII letters, digits, '-' and '_'".into(),
+        );
+    }
+    if selected("cache.multilevel") && cache.multilevel.enabled {
+        require_positive(
+            "plugins.cache.multilevel.l1_max_capacity",
+            cache.multilevel.l1_max_capacity,
+            issues,
+        );
+        require_positive(
+            "plugins.cache.multilevel.l1_ttl_secs",
+            cache.multilevel.l1_ttl_secs,
+            issues,
+        );
+    }
+    if selected("crypto.rotating_key") && plugins.crypto.rotating.enabled {
+        require_positive(
+            "plugins.crypto.rotating.max_key_versions",
+            plugins.crypto.rotating.max_key_versions,
+            issues,
+        );
+    }
+}
+
 /// Only http listeners with websockets turned on are checked; the ws block of
 /// a tcp listener, or of an http listener with `ws.enabled: false`, is inert.
 fn validate_net(config: &RinfraConfig, issues: &mut Vec<String>) {
+    let health = &config.plugins.health;
+    if health.enabled {
+        let mut paths = std::collections::HashSet::new();
+        for path in [&health.path, &health.liveness_path, &health.readiness_path] {
+            if !path.starts_with('/')
+                || path.contains(['{', '}', '?', '#', '*', ':'])
+                || !paths.insert(path)
+            {
+                issues.push(format!("invalid or duplicate health path '{path}'"));
+            }
+        }
+        for name in &health.listeners {
+            if !config
+                .plugins
+                .net
+                .listeners
+                .iter()
+                .any(|l| l.protocol == ListenerProtocol::Http && l.name == *name)
+            {
+                issues.push(format!("unknown health HTTP listener '{name}'"));
+            }
+        }
+    }
+    let mut names = std::collections::HashSet::new();
     for listener in &config.plugins.net.listeners {
+        if listener.name.trim().is_empty()
+            || !names.insert(&listener.name)
+            || listener.name == "__plugin__"
+        {
+            issues.push(format!(
+                "invalid or duplicate listener name '{}'",
+                listener.name
+            ));
+        }
+        if listener.bind.trim().is_empty() {
+            issues.push(format!("listener '{}' needs a bind address", listener.name));
+        }
         if listener.protocol != ListenerProtocol::Http {
             continue;
         }
@@ -84,10 +206,27 @@ fn validate_net(config: &RinfraConfig, issues: &mut Vec<String>) {
 
 fn validate_cluster(config: &RinfraConfig, issues: &mut Vec<String>) {
     let cluster = &config.plugins.cluster;
-    if cluster.mode.trim().eq_ignore_ascii_case("standalone") {
+    if cluster.mode == "standalone" {
         return;
     }
 
+    if !cluster.is_cluster() {
+        issues.push("plugins.cluster.mode must be standalone or cluster".into());
+    }
+    if cluster.is_external() {
+        return;
+    }
+    if !cluster.is_worker() && !cluster.is_main() {
+        issues.push("plugins.cluster.role must be main or worker".into());
+    }
+    if cluster.is_main() || cluster.backend.trim().eq_ignore_ascii_case("embedded") {
+        if cluster.cluster_token.trim().is_empty() {
+            issues.push("plugins.cluster.cluster_token is required for cluster TCP".into());
+        }
+        if cluster.main_address.trim().is_empty() {
+            issues.push("plugins.cluster.main_address is required for cluster TCP".into());
+        }
+    }
     require_positive(
         "plugins.cluster.ping_interval_secs",
         cluster.ping_interval_secs,
@@ -105,8 +244,21 @@ fn validate_cluster(config: &RinfraConfig, issues: &mut Vec<String>) {
 
 /// `MemoryMqConfig` has no `enabled` flag of its own: the in-memory bus is
 /// active exactly when it is the selected backend.
-fn validate_mq(config: &RinfraConfig, issues: &mut Vec<String>) {
-    if config.plugins.mq.backend != MqBackend::Memory {
+fn validate_mq(config: &RinfraConfig, issues: &mut Vec<String>, selected: &impl Fn(&str) -> bool) {
+    if selected("mq.redis_streams") && config.plugins.mq.backend == MqBackend::RedisStreams {
+        let streams = &config.plugins.mq.redis_streams;
+        require_positive(
+            "plugins.mq.redis_streams.batch_size",
+            streams.batch_size,
+            issues,
+        );
+        require_positive(
+            "plugins.mq.redis_streams.claim_idle_ms",
+            streams.claim_idle_ms,
+            issues,
+        );
+    }
+    if !selected("mq.memory") || config.plugins.mq.backend != MqBackend::Memory {
         return;
     }
     require_positive(
@@ -116,8 +268,15 @@ fn validate_mq(config: &RinfraConfig, issues: &mut Vec<String>) {
     );
 }
 
-fn validate_timer(config: &RinfraConfig, issues: &mut Vec<String>) {
-    if !config.plugins.timer.enabled {
+fn validate_timer(
+    config: &RinfraConfig,
+    issues: &mut Vec<String>,
+    selected: &impl Fn(&str) -> bool,
+) {
+    if !selected("timer.simple")
+        || !config.plugins.timer.enabled
+        || config.plugins.timer.engine != "simple"
+    {
         return;
     }
     require_positive(
@@ -127,23 +286,27 @@ fn validate_timer(config: &RinfraConfig, issues: &mut Vec<String>) {
     );
 }
 
-fn validate_store(config: &RinfraConfig, issues: &mut Vec<String>) {
+fn validate_store(
+    config: &RinfraConfig,
+    issues: &mut Vec<String>,
+    selected: &impl Fn(&str) -> bool,
+) {
     let store = &config.plugins.store;
-    if store.postgres.enabled {
+    if selected("store.postgres") && store.postgres.enabled {
         require_positive(
             "plugins.store.postgres.max_connections",
             store.postgres.max_connections,
             issues,
         );
     }
-    if store.mysql.enabled {
+    if selected("store.mysql") && store.mysql.enabled {
         require_positive(
             "plugins.store.mysql.max_connections",
             store.mysql.max_connections,
             issues,
         );
     }
-    if store.sqlite.enabled {
+    if selected("store.sqlite") && store.sqlite.enabled {
         require_positive(
             "plugins.store.sqlite.max_connections",
             store.sqlite.max_connections,
@@ -152,9 +315,13 @@ fn validate_store(config: &RinfraConfig, issues: &mut Vec<String>) {
     }
 }
 
-fn validate_ratelimit(config: &RinfraConfig, issues: &mut Vec<String>) {
+fn validate_ratelimit(
+    config: &RinfraConfig,
+    issues: &mut Vec<String>,
+    selected: &impl Fn(&str) -> bool,
+) {
     let ratelimit = &config.plugins.ratelimit;
-    if ratelimit.memory.enabled {
+    if selected("ratelimit.memory") && ratelimit.memory.enabled {
         require_positive(
             "plugins.ratelimit.memory.requests_per_second",
             ratelimit.memory.requests_per_second,
@@ -176,7 +343,19 @@ fn validate_ratelimit(config: &RinfraConfig, issues: &mut Vec<String>) {
             issues,
         );
     }
-    if ratelimit.redis.enabled {
+    if selected("ratelimit.redis") && ratelimit.redis.enabled {
+        require_positive(
+            "plugins.ratelimit.redis.requests_per_second",
+            ratelimit.redis.requests_per_second,
+            issues,
+        );
+        if ratelimit.redis.algorithm == super::RedisRateLimitAlgorithm::TokenBucket {
+            require_positive(
+                "plugins.ratelimit.redis.burst_size",
+                ratelimit.redis.burst_size,
+                issues,
+            );
+        }
         require_positive(
             "plugins.ratelimit.redis.window_secs",
             ratelimit.redis.window_secs,
@@ -200,6 +379,42 @@ mod tests {
             http: Some(http),
             tcp: None,
         }
+    }
+
+    #[test]
+    fn cluster_tcp_requires_a_token_and_valid_role() {
+        let mut config = RinfraConfig::default();
+        config.plugins.cluster.mode = "cluster".into();
+        config.plugins.cluster.main_address = "127.0.0.1:9000".into();
+        assert!(
+            validate(&config)
+                .unwrap_err()
+                .message
+                .contains("cluster_token")
+        );
+        config.plugins.cluster.cluster_token = "test".into();
+        config.plugins.cluster.role = "typo".into();
+        assert!(
+            validate(&config)
+                .unwrap_err()
+                .message
+                .contains("cluster.role")
+        );
+    }
+
+    #[test]
+    fn independent_backends_can_coexist_and_multilevel_requires_both_layers() {
+        let mut config = RinfraConfig::default();
+        config.plugins.cache.redis.enabled = true;
+        config.plugins.store.postgres.enabled = true;
+        config.plugins.store.mysql.enabled = true;
+        config.plugins.ratelimit.memory.enabled = true;
+        config.plugins.ratelimit.redis.enabled = true;
+        validate(&config).unwrap();
+        config.plugins.cache.multilevel.enabled = true;
+        validate(&config).unwrap();
+        config.plugins.cache.memory.enabled = false;
+        assert!(validate(&config).unwrap_err().message.contains("multilevel"));
     }
 
     #[test]
@@ -317,6 +532,8 @@ mod tests {
         let mut config = RinfraConfig::default();
         config.plugins.cluster.mode = "cluster".to_string();
         config.plugins.cluster.etcd.lease_ttl_secs = 0;
+        config.plugins.cluster.cluster_token = "test".into();
+        config.plugins.cluster.main_address = "127.0.0.1:9000".into();
         assert_eq!(config.plugins.cluster.backend, "embedded");
         assert!(validate(&config).is_ok());
     }

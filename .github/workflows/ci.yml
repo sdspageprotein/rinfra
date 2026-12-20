@@ -48,7 +48,43 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --all-features
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - run: cargo test --workspace --all-features --locked
+
+  feature-isolation:
+    name: Embedded and independent backends
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p rinfra-core --no-default-features --locked
+      - run: cargo test -p rinfra-plugins --no-default-features --locked
+      - run: cargo test -p rinfra-plugins --no-default-features --features runtime,http-server --test integration_host --locked
+      - name: Check isolated driver builds and normal dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          for feature in "" sqlite mysql postgres redis-streams; do
+            flags=(-p rinfra-plugins --no-default-features --locked)
+            if [[ -n "$feature" ]]; then
+              flags+=(--features "$feature")
+              cargo check "${flags[@]}"
+            fi
+            deps=$(cargo tree "${flags[@]}" --prefix none -e normal --format '{p}' | awk '{print $1}' | sort -u)
+            if grep -Ex 'axum|clap|hyper|reqwest|tracing-subscriber|hostname' <<<"$deps"; then
+              echo "Unexpected application dependency in ${feature:-minimal}"
+              exit 1
+            fi
+            for driver in sqlite mysql postgres; do
+              if [[ "$feature" == "$driver" ]]; then
+                grep -qx "sqlx-$driver" <<<"$deps"
+              elif grep -qx "sqlx-$driver" <<<"$deps"; then
+                echo "Unexpected $driver driver in ${feature:-minimal}"
+                exit 1
+              fi
+            done
+          done
 
   doc:
     name: Doc

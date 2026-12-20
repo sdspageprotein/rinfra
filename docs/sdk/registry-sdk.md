@@ -98,6 +98,8 @@ same keys. Registering a service under a different key (for example
 - `stop()`: send `Deregister`, close connection
 - `listNodes()`/`list_nodes()`: fetch node list from main
 
+Java, Python and TypeScript clients reconnect on the next heartbeat after three unanswered pings. Go waits one ping interval for a pong. Go's `RegisterTimeout` covers both connection and registration acknowledgement. Go's `ListNodes` uses a five-second timeout when the caller supplies no deadline.
+
 ## Unified RPC API (V1)
 
 All four SDKs expose aligned RPC concepts:
@@ -159,6 +161,8 @@ dashboards and diagnostics; use `Resolver` for routing decisions.
 ## Compatibility
 
 - Protocol: 4-byte big-endian length prefix + JSON (`ClusterMessage`)
+- The gateway accepts registration and control requests up to 64 KiB. A combined node list can carry up to 8 MiB of JSON. Upgrade Rust workers and Go and Java clients before the gateway if lists may exceed 64 KiB. Older clients cannot read larger frames.
+- If the list exceeds 8 MiB or the backend read fails, the gateway logs a warning and keeps the registration active. It skips the response to avoid sending an empty or partial list. SDK calls can time out and Rust workers retain the last snapshot. Check the backend or reduce registration metadata to restore synchronization on the next successful query.
 - Rust SDK is not split; the built-in runtime implementation is the reference implementation
 - `NodeInfo.status` is optional on the wire: a new SDK against an old main node
   (no `status` field) treats every node as `Online`, and an old SDK against a new

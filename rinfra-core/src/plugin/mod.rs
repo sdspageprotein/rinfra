@@ -2,7 +2,7 @@ mod context;
 mod manifest;
 mod registry;
 
-pub use context::PluginContext;
+pub use context::{ListenerRouter, PluginContext};
 pub use manifest::{HealthCheckResult, HealthStatus, PluginManifest};
 pub use registry::PluginRegistry;
 
@@ -13,6 +13,12 @@ use async_trait::async_trait;
 #[async_trait]
 pub trait Plugin: Send + Sync + 'static {
     fn manifest(&self) -> &PluginManifest;
+
+    /// Application and CLI preflight. Check implementation-specific settings
+    /// without opening connections or registering any resources.
+    fn validate(&self, _config: &crate::config::RinfraConfig) -> Result<(), AppError> {
+        Ok(())
+    }
 
     /// Build phase: create components and register them into `ctx`.
     /// The plugin reads its own config from `ctx.config()`.

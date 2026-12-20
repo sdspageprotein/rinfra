@@ -43,6 +43,24 @@ impl GrpcServer {
         let addr = self.parse_addr()?;
         info!(addr = %addr, "gRPC server starting");
 
+        let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
+            AppError::new(
+                ErrorCode::ServerBindFailed,
+                format!("gRPC bind {addr}: {e}"),
+            )
+        })?;
+        self.serve(listener, configure).await
+    }
+
+    pub(crate) async fn serve(
+        &self,
+        listener: tokio::net::TcpListener,
+        configure: impl FnOnce(TonicRouter) -> TonicRouter + Send,
+    ) -> Result<(), AppError> {
+        let incoming = futures_util::stream::unfold(listener, |listener| async move {
+            let connection = listener.accept().await.map(|(stream, _)| stream);
+            Some((connection, listener))
+        });
         let (mut health_reporter, health_service) = health_reporter();
         health_reporter
             .set_service_status("", tonic_health::ServingStatus::Serving)
@@ -55,7 +73,7 @@ impl GrpcServer {
         let router = configure(router);
 
         router
-            .serve_with_shutdown(addr, async move {
+            .serve_with_incoming_shutdown(incoming, async move {
                 shutdown.notified().await;
                 info!("gRPC server shutting down");
             })

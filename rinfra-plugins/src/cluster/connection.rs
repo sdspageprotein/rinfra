@@ -1,6 +1,6 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
@@ -13,7 +13,7 @@ use tokio::net::TcpStream;
 use tokio::sync::RwLock;
 use tokio_util::codec::Framed;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn, Instrument};
+use tracing::{Instrument, info, warn};
 
 use super::codec::ClusterCodec;
 
@@ -191,9 +191,28 @@ impl ClusterConnection {
         Ok(())
     }
 
+    /// Register once and hand the live session to the runtime for supervised
+    /// reconnects and graceful deregistration.
+    #[cfg(feature = "runtime")]
+    pub(crate) async fn connect_managed(
+        self,
+        shutdown: CancellationToken,
+    ) -> Result<impl Future<Output = Result<(), AppError>> + Send + 'static, AppError> {
+        let mut framed = self.tcp_connect().await?;
+        self.do_register(&mut framed).await?;
+        Ok(async move {
+            if self.message_loop(&mut framed, &shutdown).await {
+                drop(framed);
+                let state = Arc::new(AtomicU8::new(ConnectionState::Disconnected as u8));
+                self.run_loop(state, shutdown).await;
+            }
+            Ok(())
+        })
+    }
+
     /// Spawn background task: maintain connection, auto-reconnect on disconnect.
     pub fn spawn_background(self, shutdown: CancellationToken) -> ConnectionHandle {
-        let state = Arc::new(AtomicU8::new(ConnectionState::Connected as u8));
+        let state = Arc::new(AtomicU8::new(ConnectionState::Disconnected as u8));
         let handle = ConnectionHandle {
             state: state.clone(),
         };
@@ -203,7 +222,11 @@ impl ClusterConnection {
             main = %self.main_address,
         );
         tokio::spawn(
-            self.run_loop(state, shutdown).instrument(span)
+            async move {
+                self.run_loop(state.clone(), shutdown).await;
+                state.store(ConnectionState::Disconnected as u8, Ordering::SeqCst);
+            }
+            .instrument(span),
         );
         handle
     }
@@ -213,10 +236,20 @@ impl ClusterConnection {
         let max_backoff = Duration::from_secs(30);
 
         loop {
-            let mut framed = match self.tcp_connect().await {
-                Ok(f) => f,
+            let connect = async {
+                let mut framed = self.tcp_connect().await?;
+                self.do_register(&mut framed).await?;
+                Ok::<_, AppError>(framed)
+            };
+            let result = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return,
+                result = connect => result,
+            };
+            let mut framed = match result {
+                Ok(framed) => framed,
                 Err(e) => {
-                    warn!(error = %e, "reconnect tcp failed");
+                    warn!(error = %e, "connection to main failed");
                     state.store(ConnectionState::Reconnecting as u8, Ordering::SeqCst);
                     tokio::select! {
                         _ = shutdown.cancelled() => return,
@@ -226,17 +259,6 @@ impl ClusterConnection {
                     continue;
                 }
             };
-
-            if let Err(e) = self.do_register(&mut framed).await {
-                warn!(error = %e, "register failed");
-                state.store(ConnectionState::Reconnecting as u8, Ordering::SeqCst);
-                tokio::select! {
-                    _ = shutdown.cancelled() => return,
-                    _ = tokio::time::sleep(backoff) => {}
-                }
-                backoff = (backoff * 2).min(max_backoff);
-                continue;
-            }
 
             state.store(ConnectionState::Connected as u8, Ordering::SeqCst);
             backoff = Duration::from_secs(3);
@@ -258,12 +280,11 @@ impl ClusterConnection {
         shutdown: &CancellationToken,
     ) -> bool {
         let mut ping_timer = tokio::time::interval(self.ping_interval);
+        ping_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ping_timer.tick().await;
-
+        let mut missed = 0;
+        // The first tick is immediate, including after a reconnect.
         let mut sync_timer = self.node_list_poll.map(tokio::time::interval);
-        if let Some(timer) = sync_timer.as_mut() {
-            timer.tick().await;
-        }
 
         loop {
             tokio::select! {
@@ -275,9 +296,14 @@ impl ClusterConnection {
                 }
 
                 _ = ping_timer.tick() => {
+                    if missed >= 3 {
+                        warn!("main stopped responding, reconnecting");
+                        return true;
+                    }
                     if framed.send(ClusterMessage::Ping).await.is_err() {
                         return true;
                     }
+                    missed += 1;
                 }
 
                 _ = tick_or_never(sync_timer.as_mut()) => {
@@ -289,12 +315,14 @@ impl ClusterConnection {
                 frame = framed.next() => {
                     match frame {
                         Some(Ok(ClusterMessage::Ping)) => {
+                            missed = 0;
                             if framed.send(ClusterMessage::Pong).await.is_err() {
                                 return true;
                             }
                         }
-                        Some(Ok(ClusterMessage::Pong)) => {}
+                        Some(Ok(ClusterMessage::Pong)) => missed = 0,
                         Some(Ok(ClusterMessage::NodeList { nodes })) => {
+                            missed = 0;
                             self.cached.replace(nodes).await;
                         }
                         Some(Ok(_)) => {}
@@ -366,7 +394,7 @@ impl ClusterConnection {
                 format!("tcp connect to {} failed: {e}", self.main_address),
             )
         })?;
-        Ok(Framed::new(stream, ClusterCodec::new()))
+        Ok(Framed::new(stream, ClusterCodec::for_client()))
     }
 
     async fn do_register(
@@ -393,14 +421,22 @@ impl ClusterConnection {
                 })
                 .await
                 .map_err(|e| {
-                    AppError::new(ErrorCode::ClusterRegisterFailed, format!("send register: {e}"))
+                    AppError::new(
+                        ErrorCode::ClusterRegisterFailed,
+                        format!("send register: {e}"),
+                    )
                 })?;
 
             let ack = tokio::time::timeout(Duration::from_secs(5), framed.next())
                 .await
-                .map_err(|_| AppError::new(ErrorCode::ClusterRegisterFailed, "register ack timeout"))?
+                .map_err(|_| {
+                    AppError::new(ErrorCode::ClusterRegisterFailed, "register ack timeout")
+                })?
                 .ok_or_else(|| {
-                    AppError::new(ErrorCode::ClusterRegisterFailed, "connection closed before ack")
+                    AppError::new(
+                        ErrorCode::ClusterRegisterFailed,
+                        "connection closed before ack",
+                    )
                 })?
                 .map_err(|e| {
                     AppError::new(ErrorCode::ClusterRegisterFailed, format!("read ack: {e}"))
@@ -444,6 +480,96 @@ mod tests {
             status,
             last_seen_unix_ms: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn silent_gateway_is_replaced_without_waiting_for_tcp_to_close() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = ClusterPluginConfigs {
+            main_address: listener.local_addr().unwrap().to_string(),
+            drain_wait_secs: 0,
+            ..Default::default()
+        };
+        let mut conn = ClusterConnection::new(&config, vec![], HashMap::new());
+        conn.ping_interval = Duration::from_millis(40);
+        let cached = conn.cached_nodes();
+        let shutdown = CancellationToken::new();
+        let state = conn.spawn_background(shutdown.clone());
+        let register = || async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut peer = Framed::new(socket, ClusterCodec::new());
+            assert!(matches!(
+                peer.next().await,
+                Some(Ok(ClusterMessage::Register { .. }))
+            ));
+            peer.send(ClusterMessage::RegisterAck {
+                success: true,
+                error: None,
+            })
+            .await
+            .unwrap();
+            peer
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let _silent_peer = register().await;
+            let mut replacement = register().await;
+            replacement
+                .send(ClusterMessage::NodeList {
+                    nodes: vec![node("recovered", NodeStatus::Online)],
+                })
+                .await
+                .unwrap();
+            while cached.get_node("recovered").await.unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(state.is_connected());
+            shutdown.cancel();
+            while state.is_connected() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn large_node_lists_reach_workers_as_one_snapshot() {
+        use crate::cluster::{ClusterServer, ConnectedRegistry};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = ClusterPluginConfigs {
+            main_address: listener.local_addr().unwrap().to_string(),
+            drain_wait_secs: 0,
+            ..Default::default()
+        };
+        let registry = Arc::new(ConnectedRegistry::new(5));
+        for id in ["left", "right"] {
+            let metadata = HashMap::from([("info".to_owned(), "a".repeat(36 * 1024))]);
+            registry
+                .register(id.to_owned(), NodeRole::Worker, vec![], metadata)
+                .await;
+        }
+        let server = ClusterServer::new(registry, config.cluster_token.clone(), 5);
+        let stop = CancellationToken::new();
+        let cancel = stop.clone();
+        let main = tokio::spawn(async move { server.serve(listener, cancel).await });
+        let mut conn = ClusterConnection::new(&config, vec![], HashMap::new());
+        conn.node_list_poll = Some(Duration::from_millis(50));
+        let cached = conn.cached_nodes();
+        conn.spawn_background(stop.clone());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while cached.list_nodes().await.unwrap().len() != 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        for id in ["left", "right"] {
+            let node = cached.get_node(id).await.unwrap().unwrap();
+            assert_eq!(node.metadata["info"].len(), 36 * 1024);
+        }
+        stop.cancel();
+        main.await.unwrap().unwrap();
     }
 
     #[tokio::test]

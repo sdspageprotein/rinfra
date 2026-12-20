@@ -1,19 +1,66 @@
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use rinfra_core::config::HttpClientConfig;
 use rinfra_core::error::{AppError, ErrorCode};
 use rinfra_core::http_client::{HttpClient, HttpMethod, HttpRequest, HttpResponse};
-use rinfra_core::resilience::CircuitBreaker;
+use rinfra_core::resilience::{CircuitBreaker, CircuitBreakerConfig};
+
+const MAX_ORIGINS: usize = 1024;
+
+enum Breakers {
+    Disabled,
+    Shared(Arc<CircuitBreaker>),
+    PerOrigin {
+        config: CircuitBreakerConfig,
+        entries: Mutex<HashMap<String, (Instant, Arc<CircuitBreaker>)>>,
+    },
+}
+
+impl Breakers {
+    fn select(&self, url: &str) -> Option<Arc<CircuitBreaker>> {
+        let (config, entries) = match self {
+            Self::Disabled => return None,
+            Self::Shared(cb) => return Some(cb.clone()),
+            Self::PerOrigin { config, entries } => (config, entries),
+        };
+        let url = reqwest::Url::parse(url).ok()?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        // Normalizes default ports and excludes credentials, path and query.
+        let key = url.origin().ascii_serialization();
+        let mut entries = entries.lock().unwrap();
+        if let Some((last, cb)) = entries.get_mut(&key) {
+            *last = Instant::now();
+            return Some(cb.clone());
+        }
+        // Bound memory even for user-supplied destinations. Never evict a
+        // group with outstanding requests or share a fallback breaker.
+        if entries.len() >= MAX_ORIGINS {
+            let oldest = entries
+                .iter()
+                .filter(|(_, (_, cb))| Arc::strong_count(cb) == 1)
+                .min_by_key(|(_, (last, _))| *last)
+                .map(|(key, _)| key.clone())?;
+            entries.remove(&oldest);
+        }
+        let cb = Arc::new(CircuitBreaker::new("http_client", config.clone()));
+        entries.insert(key, (Instant::now(), cb.clone()));
+        Some(cb)
+    }
+}
 
 /// HTTP client backed by `reqwest` with configurable timeout, retry, and
 /// optional circuit breaker for fail-fast protection.
 pub struct ReqwestHttpClient {
     client: reqwest::Client,
     max_retries: u32,
+    max_response_bytes: usize,
     retry_delay: Duration,
-    breaker: Option<Arc<CircuitBreaker>>,
+    breakers: Breakers,
 }
 
 impl ReqwestHttpClient {
@@ -29,48 +76,103 @@ impl ReqwestHttpClient {
                 )
             })?;
 
-        Ok(Self {
-            client,
-            max_retries: config.max_retries,
-            retry_delay: Duration::from_millis(config.retry_delay_ms),
-            breaker: None,
-        })
+        Ok(Self::from_client_with_config(client, config))
     }
 
+    /// Keep the host's TLS, proxy, user agent, connection pool and timeouts.
+    pub fn from_client(client: reqwest::Client) -> Self {
+        Self::from_client_with_config(client, &HttpClientConfig::default())
+    }
+
+    /// Apply retry and response buffering settings to a host client. As with
+    /// `new`, the low-level adapter leaves breakers off. The built-in plugin
+    /// installs the configured per-origin policy, or call `with_origin_breakers`.
+    pub fn from_client_with_config(client: reqwest::Client, config: &HttpClientConfig) -> Self {
+        Self {
+            client,
+            max_retries: config.max_retries,
+            max_response_bytes: match config.max_response_bytes {
+                0 => usize::MAX,
+                limit => limit,
+            },
+            retry_delay: Duration::from_millis(config.retry_delay_ms),
+            breakers: Breakers::Disabled,
+        }
+    }
+
+    /// Reuse the configured connection pool for streaming or SDK-specific
+    /// requests. The wrapper's retry, breaker and buffering policies do not apply.
+    pub fn client(&self) -> &reqwest::Client {
+        &self.client
+    }
+
+    /// Explicitly share a breaker across this client's destinations.
     pub fn with_circuit_breaker(mut self, breaker: Arc<CircuitBreaker>) -> Self {
-        self.breaker = Some(breaker);
+        self.breakers = Breakers::Shared(breaker);
         self
     }
+
+    /// Isolate failures by scheme, host and effective port.
+    pub fn with_origin_breakers(mut self, config: CircuitBreakerConfig) -> Self {
+        self.breakers = Breakers::PerOrigin {
+            config,
+            entries: Mutex::default(),
+        };
+        self
+    }
+}
+
+fn retryable(request: &HttpRequest) -> bool {
+    matches!(
+        request.method,
+        HttpMethod::Get
+            | HttpMethod::Head
+            | HttpMethod::Options
+            | HttpMethod::Put
+            | HttpMethod::Delete
+    ) || request
+        .headers
+        .iter()
+        .any(|(key, value)| key.eq_ignore_ascii_case("idempotency-key") && !value.trim().is_empty())
 }
 
 #[async_trait]
 impl HttpClient for ReqwestHttpClient {
     async fn request(&self, req: HttpRequest) -> Result<HttpResponse, AppError> {
-        if let Some(ref cb) = self.breaker {
+        let breaker = self.breakers.select(&req.url);
+        self.request_with_breaker(req, breaker.as_deref()).await
+    }
+}
+
+impl ReqwestHttpClient {
+    /// Override grouping for one call, or pass None to disable breaking
+    /// while keeping the adapter's retry and response limits.
+    pub async fn request_with_breaker(
+        &self,
+        req: HttpRequest,
+        breaker: Option<&CircuitBreaker>,
+    ) -> Result<HttpResponse, AppError> {
+        if let Some(cb) = breaker {
             if !cb.allow_request() {
                 return Err(AppError::new(
                     ErrorCode::CircuitBreakerOpen,
-                    format!("circuit breaker '{}' is open, rejecting HTTP request to {}", cb.name(), req.url),
+                    format!("circuit breaker '{}' is open", cb.name()),
                 ));
             }
         }
 
         let mut last_err = None;
-        let attempts = self.max_retries + 1;
+        let retries = if retryable(&req) { self.max_retries } else { 0 };
 
-        for attempt in 0..attempts {
+        for attempt in 0..=retries {
             if attempt > 0 {
-                tracing::debug!(
-                    attempt,
-                    url = %req.url,
-                    "retrying HTTP request"
-                );
+                tracing::debug!(attempt, "retrying HTTP request");
                 tokio::time::sleep(self.retry_delay).await;
             }
 
             match self.do_request(&req).await {
                 Ok(resp) => {
-                    if let Some(ref cb) = self.breaker {
+                    if let Some(cb) = breaker {
                         if resp.is_success() {
                             cb.record_success();
                         } else if resp.status >= 500 {
@@ -80,8 +182,11 @@ impl HttpClient for ReqwestHttpClient {
                     return Ok(resp);
                 }
                 Err(e) => {
-                    if let Some(ref cb) = self.breaker {
+                    if let Some(cb) = breaker {
                         cb.record_failure();
+                    }
+                    if e.code == ErrorCode::InvalidArgument {
+                        return Err(e);
                     }
                     last_err = Some(e);
                 }
@@ -118,16 +223,13 @@ impl ReqwestHttpClient {
             builder = builder.timeout(Duration::from_secs(secs));
         }
 
-        let response = builder.send().await.map_err(|e| {
+        let mut response = builder.send().await.map_err(|e| {
             if e.is_timeout() {
-                AppError::new(
-                    ErrorCode::HttpTimeout,
-                    format!("HTTP request timed out: {}", req.url),
-                )
+                AppError::new(ErrorCode::HttpTimeout, "HTTP request timed out")
             } else {
                 AppError::new(
                     ErrorCode::HttpRequestFailed,
-                    format!("HTTP request failed: {e}"),
+                    format!("HTTP request failed: {}", e.without_url()),
                 )
             }
         })?;
@@ -138,17 +240,35 @@ impl ReqwestHttpClient {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
             .collect();
-        let body = response.bytes().await.map_err(|e| {
+        let oversized = || {
+            AppError::new(
+                ErrorCode::InvalidArgument,
+                "HTTP response exceeds max_response_bytes",
+            )
+        };
+        if response
+            .content_length()
+            .is_some_and(|n| n > self.max_response_bytes as u64)
+        {
+            return Err(oversized());
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|e| {
             AppError::new(
                 ErrorCode::HttpRequestFailed,
-                format!("failed to read response body: {e}"),
+                format!("failed to read response: {}", e.without_url()),
             )
-        })?;
+        })? {
+            if chunk.len() > self.max_response_bytes - body.len() {
+                return Err(oversized());
+            }
+            body.extend_from_slice(&chunk);
+        }
 
         Ok(HttpResponse {
             status,
             headers,
-            body: body.to_vec(),
+            body,
         })
     }
 }
@@ -164,7 +284,71 @@ mod tests {
             user_agent: "rinfra-test/0.1".into(),
             max_retries: 0,
             retry_delay_ms: 100,
+            max_response_bytes: 1024,
+            circuit_breaker: None,
         }
+    }
+
+    #[test]
+    fn origin_breakers_normalize_ports_and_bound_the_number_of_destinations() {
+        let breakers = Breakers::PerOrigin {
+            config: Default::default(),
+            entries: Mutex::default(),
+        };
+        let first = breakers.select("https://EXAMPLE.com:443/one?x=1").unwrap();
+        assert!(Arc::ptr_eq(
+            &first,
+            &breakers.select("https://example.com/two").unwrap()
+        ));
+        assert!(!Arc::ptr_eq(
+            &first,
+            &breakers.select("http://example.com:443").unwrap()
+        ));
+        for i in 0..MAX_ORIGINS {
+            breakers
+                .select(&format!("https://service-{i}.example.com"))
+                .unwrap();
+        }
+        assert!(Arc::ptr_eq(
+            &first,
+            &breakers.select("https://example.com/").unwrap()
+        ));
+        let Breakers::PerOrigin { entries, .. } = breakers else {
+            unreachable!()
+        };
+        assert_eq!(entries.lock().unwrap().len(), MAX_ORIGINS);
+    }
+
+    #[test]
+    fn post_and_patch_require_an_idempotency_key_for_retries() {
+        for method in [HttpMethod::Post, HttpMethod::Patch] {
+            let req = HttpRequest::new(method, "http://localhost");
+            assert!(!retryable(&req));
+            assert!(retryable(&req.header("Idempotency-Key", "operation-1")));
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_removes_buffer_limit_and_sdk_can_stream_past_wrapper_limit() {
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", socket.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let router = axum::Router::new().route("/", axum::routing::get(|| async { "payload" }));
+            axum::serve(socket, router).await.unwrap();
+        });
+        let mut cfg = default_config();
+        cfg.max_response_bytes = 3;
+        let limited = ReqwestHttpClient::new(&cfg).unwrap();
+        assert_eq!(
+            limited.get(&url).await.unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+        let mut response = limited.client().get(&url).send().await.unwrap();
+        assert!(response.chunk().await.unwrap().is_some());
+        cfg.max_response_bytes = 0;
+        let unlimited = ReqwestHttpClient::new(&cfg).unwrap();
+        assert_eq!(unlimited.get(&url).await.unwrap().body, b"payload");
+        server.abort();
     }
 
     #[test]

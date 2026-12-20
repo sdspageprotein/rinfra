@@ -11,6 +11,7 @@ pub mod error;
 pub mod file_store;
 pub mod http_client;
 pub mod i18n;
+pub mod instances;
 pub mod lock;
 pub mod mq;
 pub mod net;
@@ -59,9 +60,11 @@ pub use timer::{
     TimerEngine, TimerEngineRegistry, TimerHandler, TimerSchedule, TimerScope, TimerTask,
     TimerTaskInfo, TimerTaskStatus,
 };
+pub use store::{DbConnection, DbExecutor, DbRow, DbValue, FromDbValue, IntoDbValue, Store, StoreRegistry, Transaction};
+#[cfg(feature = "repository")]
 pub use store::{
-    AndSpec, Auditable, BetweenSpec, DbConnection, DbExecutor, DbRow, DbValue, Entity, EqSpec,
-    FromDbValue, FromRow, InSpec, IntoDbValue, LikeSpec, OrderBy, OrSpec, QueryOptions, Repository,
-    SoftDeletable, SortDirection, Specification, Store, StoreRegistry, ToRow, Transaction,
+    AndSpec, Auditable, BetweenSpec, Entity, EqSpec,
+    FromRow, InSpec, LikeSpec, OrderBy, OrSpec, QueryOptions, Repository,
+    SoftDeletable, SortDirection, Specification, ToRow,
     now_unix_secs,
 };

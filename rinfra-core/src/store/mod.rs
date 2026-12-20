@@ -1,6 +1,9 @@
+#[cfg(feature = "repository")]
 mod audit;
+#[cfg(feature = "repository")]
 mod mapping;
 mod registry;
+#[cfg(feature = "repository")]
 mod spec;
 mod value;
 
@@ -8,10 +11,15 @@ use async_trait::async_trait;
 
 use crate::error::AppError;
 
-pub use audit::{now_unix_secs, Auditable, SoftDeletable};
+#[cfg(feature = "repository")]
+pub use audit::{Auditable, SoftDeletable, now_unix_secs};
+#[cfg(feature = "repository")]
 pub use mapping::{FromRow, ToRow};
 pub use registry::StoreRegistry;
-pub use spec::{AndSpec, BetweenSpec, EqSpec, InSpec, LikeSpec, OrSpec, Specification};
+#[cfg(feature = "repository")]
+pub use spec::{
+    AndSpec, BetweenSpec, EqSpec, InSpec, LikeSpec, OrSpec, Specification, is_column_name,
+};
 pub use value::{DbValue, FromDbValue, IntoDbValue};
 
 // ---------------------------------------------------------------------------
@@ -70,13 +78,19 @@ impl DbRow {
 // ---------------------------------------------------------------------------
 
 /// Abstraction for executing SQL statements against a database.
+///
+/// Use pool-backed `query` and `query_one` for reads. A driver such as SQLite
+/// may commit a write before its result rows are decoded. For writes returning
+/// rows, use [`DbConnection::query_returning`] or an explicit transaction.
 #[async_trait]
 pub trait DbExecutor: Send + Sync {
     /// Execute a statement, returning the number of affected rows.
     async fn execute(&self, sql: &str, params: &[DbValue]) -> Result<u64, AppError>;
-    /// Execute a query, returning all result rows.
+    /// Execute a query, returning all result rows. A decoding error alone
+    /// does not guarantee rollback on a pool-backed executor.
     async fn query(&self, sql: &str, params: &[DbValue]) -> Result<Vec<DbRow>, AppError>;
-    /// Execute a query expecting at most one row.
+    /// Execute a query expecting at most one row. Use [`DbConnection::query_returning`]
+    /// for a write even if it returns just one row.
     async fn query_one(&self, sql: &str, params: &[DbValue]) -> Result<Option<DbRow>, AppError>;
 }
 
@@ -87,97 +101,77 @@ pub trait Transaction: DbExecutor {
     async fn rollback(self: Box<Self>) -> Result<(), AppError>;
 }
 
+/// SQL syntax used by the generic repository.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SqlDialect {
+    Postgres,
+    Mysql,
+    Sqlite,
+}
+
+impl SqlDialect {
+    pub fn placeholder(self, index: usize) -> String {
+        match self {
+            Self::Postgres => format!("${index}"),
+            Self::Mysql | Self::Sqlite => "?".into(),
+        }
+    }
+}
+
 /// Full database connection providing executor access and transaction support.
 /// Extends `Store` to include query capabilities.
 #[async_trait]
 pub trait DbConnection: Store {
+    fn dialect(&self) -> SqlDialect {
+        SqlDialect::Postgres
+    }
+
     /// Obtain an executor backed by the connection pool.
     async fn executor(&self) -> Result<Box<dyn DbExecutor>, AppError>;
     /// Begin a new transaction.
     async fn begin(&self) -> Result<Box<dyn Transaction>, AppError>;
+
+    /// Execute a row-producing write in its own transaction. All returned
+    /// columns must decode into DbRow before commit. For application-level
+    /// validation before commit, use begin() and commit explicitly.
+    async fn query_returning(&self, sql: &str, params: &[DbValue]) -> Result<Vec<DbRow>, AppError> {
+        let tx = self.begin().await?;
+        let rows = tx.query(sql, params).await;
+        tx.finish(rows).await
+    }
+}
+
+impl dyn Transaction {
+    /// Commit a successful result, or roll back a failed operation, including
+    /// application-level decoding. A failed rollback leaves the outcome unknown.
+    pub async fn finish<T>(self: Box<Self>, result: Result<T, AppError>) -> Result<T, AppError> {
+        match result {
+            Ok(value) => {
+                self.commit().await?;
+                Ok(value)
+            }
+            Err(error) => {
+                self.rollback().await.map_err(|rollback| {
+                    AppError::with_source(
+                        crate::error::ErrorCode::StoreOutcomeUnknown,
+                        format!("rollback unconfirmed after {error}: {rollback}"),
+                        rollback,
+                    )
+                })?;
+                Err(error)
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Entity / Repository
 // ---------------------------------------------------------------------------
 
-/// Represents a database row that can be identified by a primary key.
-pub trait Entity: Send + Sync + 'static {
-    type Id: Send + Sync + 'static;
-    fn id(&self) -> &Self::Id;
-}
-
-/// Sort direction for query ordering.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SortDirection {
-    Asc,
-    Desc,
-}
-
-/// A single ordering clause.
-#[derive(Debug, Clone)]
-pub struct OrderBy {
-    pub field: String,
-    pub direction: SortDirection,
-}
-
-/// Pagination and ordering options for queries.
-#[derive(Debug, Clone)]
-pub struct QueryOptions {
-    pub limit: i64,
-    pub offset: i64,
-    pub order_by: Vec<OrderBy>,
-}
-
-impl Default for QueryOptions {
-    fn default() -> Self {
-        Self {
-            limit: 100,
-            offset: 0,
-            order_by: Vec::new(),
-        }
-    }
-}
-
-/// Generic repository trait for basic CRUD operations.
-#[async_trait]
-pub trait Repository<T: Entity>: Send + Sync + 'static {
-    async fn find_by_id(&self, id: &T::Id) -> Result<Option<T>, AppError>;
-    async fn find_all(&self, opts: &QueryOptions) -> Result<Vec<T>, AppError>;
-    async fn count(&self) -> Result<u64, AppError>;
-    async fn create(&self, entity: &T) -> Result<T, AppError>;
-    async fn update(&self, entity: &T) -> Result<T, AppError>;
-    async fn delete(&self, id: &T::Id) -> Result<bool, AppError>;
-    async fn exists(&self, id: &T::Id) -> Result<bool, AppError>;
-
-    /// Find entities matching a specification with pagination.
-    async fn find_by(
-        &self,
-        _spec: &dyn Specification,
-        _opts: &QueryOptions,
-    ) -> Result<Vec<T>, AppError> {
-        Err(AppError::new(
-            crate::error::ErrorCode::Internal,
-            "find_by not implemented",
-        ))
-    }
-
-    /// Count entities matching a specification.
-    async fn count_by(&self, _spec: &dyn Specification) -> Result<u64, AppError> {
-        Err(AppError::new(
-            crate::error::ErrorCode::Internal,
-            "count_by not implemented",
-        ))
-    }
-
-    /// Delete entities matching a specification, returning rows affected.
-    async fn delete_by(&self, _spec: &dyn Specification) -> Result<u64, AppError> {
-        Err(AppError::new(
-            crate::error::ErrorCode::Internal,
-            "delete_by not implemented",
-        ))
-    }
-}
+#[cfg(feature = "repository")]
+mod repository;
+#[cfg(feature = "repository")]
+pub use repository::*;
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -187,9 +181,51 @@ pub trait Repository<T: Entity>: Send + Sync + 'static {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn failed_rollback_does_not_report_a_safe_to_retry_decode_failure() {
+        use crate::error::ErrorCode;
+
+        struct BrokenTransaction;
+
+        #[async_trait]
+        impl DbExecutor for BrokenTransaction {
+            async fn execute(&self, _: &str, _: &[DbValue]) -> Result<u64, AppError> {
+                unreachable!()
+            }
+            async fn query(&self, _: &str, _: &[DbValue]) -> Result<Vec<DbRow>, AppError> {
+                Err(AppError::new(ErrorCode::StoreDecodeFailed, "bad column"))
+            }
+            async fn query_one(&self, _: &str, _: &[DbValue]) -> Result<Option<DbRow>, AppError> {
+                unreachable!()
+            }
+        }
+
+        #[async_trait]
+        impl Transaction for BrokenTransaction {
+            async fn commit(self: Box<Self>) -> Result<(), AppError> {
+                panic!("a failed query must never be committed")
+            }
+            async fn rollback(self: Box<Self>) -> Result<(), AppError> {
+                Err(AppError::new(
+                    ErrorCode::StoreQueryFailed,
+                    "connection lost",
+                ))
+            }
+        }
+
+        let tx: Box<dyn Transaction> = Box::new(BrokenTransaction);
+        let result = tx.query("test", &[]).await;
+        let error = tx.finish(result).await.err().unwrap();
+        assert_eq!(error.code, ErrorCode::StoreOutcomeUnknown);
+        assert!(error.message.contains("bad column"));
+        assert!(error.message.contains("connection lost"));
+    }
+
+    #[cfg(feature = "repository")]
     struct StubEntity {
         id: i64,
     }
+    #[cfg(feature = "repository")]
     impl Entity for StubEntity {
         type Id = i64;
         fn id(&self) -> &i64 {
@@ -197,12 +233,14 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "repository")]
     #[test]
     fn test_entity_id() {
         let e = StubEntity { id: 42 };
         assert_eq!(*e.id(), 42);
     }
 
+    #[cfg(feature = "repository")]
     #[test]
     fn test_query_options_default() {
         let opts = QueryOptions::default();
@@ -230,6 +268,7 @@ mod tests {
         assert!(result.is_err());
     }
 
+    #[cfg(feature = "repository")]
     #[test]
     fn test_sort_direction() {
         let asc = SortDirection::Asc;

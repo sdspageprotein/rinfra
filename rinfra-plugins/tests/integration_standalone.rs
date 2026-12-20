@@ -1,3 +1,4 @@
+#![cfg(all(feature = "http-server", feature = "http-client"))]
 use std::sync::Arc;
 
 use rinfra_core::net::middleware::HttpMiddlewareRegistry;

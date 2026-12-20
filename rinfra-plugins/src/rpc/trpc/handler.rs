@@ -30,6 +30,13 @@ impl TrpcHandler {
         }
     }
 
+    #[cfg(feature = "runtime")]
+    pub(crate) fn with_services(entries: Vec<(String, ServiceHandlerFn)>) -> Self {
+        Self {
+            services: RwLock::new(entries.into_iter().collect()),
+        }
+    }
+
     pub async fn register<F, Fut>(&self, name: &str, handler: F)
     where
         F: Fn(Vec<u8>) -> Fut + Send + Sync + 'static,
@@ -69,9 +76,10 @@ impl TcpHandler for TrpcHandler {
             FrameKind::Tell => {
                 let handler = self.services.read().await.get(&frame.service).cloned();
                 if let Some(h) = handler {
-                    tokio::spawn(async move {
-                        let _ = h(frame.payload).await;
-                    });
+                    // A Tell has no reply, but still owns in-flight work.
+                    if let Err(e) = h(frame.payload).await {
+                        warn!(error = %e, "trpc tell failed");
+                    }
                 } else {
                     warn!(service = %frame.service, "trpc tell: service not found");
                 }
@@ -104,8 +112,12 @@ impl TcpHandler for TrpcHandler {
                     },
                 };
 
-                let reply = serde_json::to_vec(&response)
-                    .map_err(|e| AppError::new(rinfra_core::error::ErrorCode::Internal, format!("serialize frame: {e}")))?;
+                let reply = serde_json::to_vec(&response).map_err(|e| {
+                    AppError::new(
+                        rinfra_core::error::ErrorCode::Internal,
+                        format!("serialize frame: {e}"),
+                    )
+                })?;
                 Ok(Some(reply))
             }
             _ => {
